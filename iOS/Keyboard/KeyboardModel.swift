@@ -311,10 +311,16 @@ final class KeyboardModel: ObservableObject {
 
     /// Fields whose text must never leave the phone. Secure fields don't
     /// even get a third-party keyboard; these are the rest.
-    private static let sensitiveContentTypes: Set<UITextContentType> = [
-        .password, .newPassword, .oneTimeCode,
-        .creditCardNumber, .creditCardSecurityCode, .creditCardExpiration,
-    ]
+    private static let sensitiveContentTypes: Set<UITextContentType> = {
+        var types: Set<UITextContentType> = [
+            .password, .newPassword, .oneTimeCode, .creditCardNumber,
+        ]
+        if #available(iOS 17.0, *) {
+            types.insert(.creditCardSecurityCode)
+            types.insert(.creditCardExpiration)
+        }
+        return types
+    }()
 
     /// Phone pads never get a third-party keyboard, so they aren't here.
     private static let digitPads: Set<UIKeyboardType> = [.numberPad, .decimalPad, .asciiCapableNumberPad]
