@@ -1,0 +1,108 @@
+workflows:
+  ios16-trollstore-ipa:
+    name: Type4Me iOS 16 IPA (TrollStore)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Check Xcode & install xcodegen
+        script: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+      - name: Generate Xcode project
+        script: |
+          cd iOS
+          xcodegen generate
+          ls -la Type4MeiOS.xcodeproj
+      - name: Build Type4MeiOS (Release, iphoneos, unsigned)
+        script: |
+          set -euo pipefail
+          cd iOS
+          xcodebuild \
+            -project Type4MeiOS.xcodeproj \
+            -scheme Type4MeiOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            build
+      - name: Package TrollStore IPA with preserved entitlements
+        script: |
+          set -euo pipefail
+          cd iOS
+          APP_PATH="build/Build/Products/Release-iphoneos/Type4MeiOS.app"
+          test -d "$APP_PATH"
+          ls -la "$APP_PATH"
+          ls -la "$APP_PATH/PlugIns"
+
+          cat > /tmp/app.entitlements <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>application-identifier</key>
+            <string>T4MIOS1600.com.type4me.ios</string>
+            <key>com.apple.developer.team-identifier</key>
+            <string>T4MIOS1600</string>
+            <key>keychain-access-groups</key>
+            <array>
+              <string>T4MIOS1600.com.type4me.ios</string>
+            </array>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.type4me.ios</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          cat > /tmp/keyboard.entitlements <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>application-identifier</key>
+            <string>T4MIOS1600.com.type4me.ios.keyboard</string>
+            <key>com.apple.developer.team-identifier</key>
+            <string>T4MIOS1600</string>
+            <key>keychain-access-groups</key>
+            <array>
+              <string>T4MIOS1600.com.type4me.ios.keyboard</string>
+            </array>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.type4me.ios</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          rm -rf Payload Type4Me-iOS16-TrollStore.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/Type4MeiOS.app
+
+          if [ -d Payload/Type4MeiOS.app/Frameworks ]; then
+            find Payload/Type4MeiOS.app/Frameworks -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -exec codesign --force --sign - {} \;
+          fi
+          codesign --force --sign - --entitlements /tmp/keyboard.entitlements Payload/Type4MeiOS.app/PlugIns/Type4MeKeyboard.appex
+          codesign --force --sign - --entitlements /tmp/app.entitlements Payload/Type4MeiOS.app
+
+          echo "=== Verify MinimumOSVersion & Entitlements ==="
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Payload/Type4MeiOS.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Payload/Type4MeiOS.app/PlugIns/Type4MeKeyboard.appex/Info.plist
+          codesign -d --entitlements :- Payload/Type4MeiOS.app
+          codesign -d --entitlements :- Payload/Type4MeiOS.app/PlugIns/Type4MeKeyboard.appex
+
+          zip -qry Type4Me-iOS16-TrollStore.ipa Payload
+          ls -lh Type4Me-iOS16-TrollStore.ipa
+    artifacts:
+      - iOS/Type4Me-iOS16-TrollStore.ipa
