@@ -271,7 +271,7 @@ enum DictationChannel {
 
     private static let decoder: JSONDecoder = {
         let d = JSONDecoder()
-        d.dateEncodingStrategy = .millisecondsSince1970
+        d.dateDecodingStrategy = .millisecondsSince1970
         return d
     }()
 
