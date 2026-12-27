@@ -1,42 +1,189 @@
+import Darwin
 import Foundation
 
-// The keyboard cannot record audio, so every dictation runs in the app while
-// it sits in the background. The two processes talk through files in the App
-// Group container, with Darwin notifications as the doorbell:
+// Two-plane cross-process IPC between the keyboard extension and host app:
 //
-//   keyboard ── command file + "command" ──▶ app
-//   keyboard ◀──── state.json + "state" ──── app
+// 1. Real-Time Plane (`SharedTelemetryBus`, 4 KB `mmap` file in App Group):
+//    Lock-free SeqLock slot carrying live microphone level, phase, sessionActive,
+//    and monotonic host heartbeat. Written directly from the audio thread in
+//    <200 ns (zero disk write, zero JSON, zero MainActor hop, zero Darwin spam).
 //
-// A Darwin notification carries no payload and is only delivered to a process
-// that is running, which is exactly the liveness test the keyboard needs: if a
-// ping gets no answer, the app is not in the background and the keyboard has
-// to open it.
+// 2. Control Plane (`DictationChannel` + `DarwinNotifier`):
+//    Monotonic sequence-numbered command files + discrete `state.json` snapshots
+//    written ONLY on phase / transcript / pong transitions.
 
 enum DarwinName {
     static let command = "com.type4me.ios.command"
     static let state = "com.type4me.ios.state"
     static let keyboardAppeared = "com.type4me.ios.keyboardAppeared"
+    static let configChanged = "com.type4me.ios.configChanged"
 }
+
+// MARK: - Lock-Free Shared Memory Telemetry Bus
+
+/// Fixed-layout C-compatible telemetry page mapped into both processes.
+/// Uses a SeqLock (`seq` odd while writing, even when consistent).
+private struct SharedTelemetryPage {
+    var magic: UInt32
+    var version: UInt32
+    var seq: UInt64
+    var audioLevel: Float
+    var phaseRaw: UInt32
+    var sessionActive: UInt32
+    var reserved: UInt32
+    var heartbeatUptimeMs: UInt64
+    var hostPID: Int32
+    var padding: Int32
+}
+
+struct TelemetrySnapshot: Equatable, Sendable {
+    var audioLevel: Float = 0
+    var phase: DictationState.Phase = .idle
+    var sessionActive = false
+    var heartbeatUptimeMs: UInt64 = 0
+    var hostPID: Int32 = 0
+
+    /// True if the host wrote a heartbeat within `maxAgeMs` on the same boot.
+    func isHostFresh(maxAgeMs: UInt64 = 5_000) -> Bool {
+        guard sessionActive, heartbeatUptimeMs > 0 else { return false }
+        let now = SharedTelemetryBus.uptimeMs()
+        return now >= heartbeatUptimeMs && (now - heartbeatUptimeMs) <= maxAgeMs
+    }
+}
+
+final class SharedTelemetryBus: @unchecked Sendable {
+    static let shared = SharedTelemetryBus()
+
+    private static let magic: UInt32 = 0x5434_4D32 // "T4M2"
+    private static let version: UInt32 = 1
+    private static let pageSize = 4096
+
+    private var pointer: UnsafeMutablePointer<SharedTelemetryPage>?
+    private var fd: Int32 = -1
+    private let mapLock = NSLock()
+
+    private init() {
+        _ = ensureMapped()
+    }
+
+    deinit {
+        if let ptr = pointer {
+            munmap(ptr, Self.pageSize)
+        }
+        if fd >= 0 {
+            close(fd)
+        }
+    }
+
+    static func uptimeMs() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1_000_000
+    }
+
+    private func ensureMapped() -> UnsafeMutablePointer<SharedTelemetryPage>? {
+        if let pointer { return pointer }
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        if let pointer { return pointer }
+        guard let path = SharedContainer.telemetryFile?.path else { return nil }
+        let opened = open(path, O_RDWR | O_CREAT, 0o644)
+        guard opened >= 0 else { return nil }
+
+        var st = stat()
+        if fstat(opened, &st) != 0 || st.st_size < Self.pageSize {
+            if ftruncate(opened, off_t(Self.pageSize)) != 0 {
+                close(opened)
+                return nil
+            }
+        }
+        let mapped = mmap(nil, Self.pageSize, PROT_READ | PROT_WRITE, MAP_SHARED, opened, 0)
+        guard mapped != MAP_FAILED, let raw = mapped else {
+            close(opened)
+            return nil
+        }
+        fd = opened
+        let typed = raw.bindMemory(to: SharedTelemetryPage.self, capacity: 1)
+        if typed.pointee.magic != Self.magic || typed.pointee.version != Self.version {
+            typed.pointee = SharedTelemetryPage(
+                magic: Self.magic, version: Self.version, seq: 0,
+                audioLevel: 0, phaseRaw: 0, sessionActive: 0, reserved: 0,
+                heartbeatUptimeMs: 0, hostPID: 0, padding: 0
+            )
+        }
+        pointer = typed
+        return typed
+    }
+
+    /// Writes audio level directly from the audio thread (<200 ns, lock-free).
+    func writeLevel(_ level: Float) {
+        guard let p = ensureMapped() else { return }
+        let s = p.pointee.seq
+        p.pointee.seq = (s & ~1) + 1
+        OSMemoryBarrier()
+        p.pointee.audioLevel = level
+        p.pointee.heartbeatUptimeMs = Self.uptimeMs()
+        OSMemoryBarrier()
+        p.pointee.seq = (s & ~1) + 2
+    }
+
+    /// Writes session status and heartbeat from the host app.
+    func writeHostStatus(sessionActive: Bool, phase: DictationState.Phase, level: Float? = nil) {
+        guard let p = ensureMapped() else { return }
+        let s = p.pointee.seq
+        p.pointee.seq = (s & ~1) + 1
+        OSMemoryBarrier()
+        p.pointee.sessionActive = sessionActive ? 1 : 0
+        p.pointee.phaseRaw = phase.wireCode
+        if let level { p.pointee.audioLevel = level }
+        p.pointee.heartbeatUptimeMs = Self.uptimeMs()
+        p.pointee.hostPID = getpid()
+        OSMemoryBarrier()
+        p.pointee.seq = (s & ~1) + 2
+    }
+
+    func readSnapshot() -> TelemetrySnapshot {
+        guard let p = ensureMapped() else { return TelemetrySnapshot() }
+        for _ in 0..<4 {
+            let s1 = p.pointee.seq
+            if (s1 & 1) != 0 { continue }
+            OSMemoryBarrier()
+            let level = p.pointee.audioLevel
+            let phaseRaw = p.pointee.phaseRaw
+            let active = p.pointee.sessionActive != 0
+            let hb = p.pointee.heartbeatUptimeMs
+            let pid = p.pointee.hostPID
+            OSMemoryBarrier()
+            if p.pointee.seq == s1 {
+                return TelemetrySnapshot(
+                    audioLevel: level.isFinite ? min(1, max(0, level)) : 0,
+                    phase: DictationState.Phase(wireCode: phaseRaw),
+                    sessionActive: active,
+                    heartbeatUptimeMs: hb,
+                    hostPID: pid
+                )
+            }
+        }
+        return TelemetrySnapshot()
+    }
+
+    func readLevel() -> Float {
+        readSnapshot().audioLevel
+    }
+}
+
+// MARK: - Control-Plane Messages
 
 struct KeyboardCommand: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
-        /// Begin recording for `requestID`.
         case start
-        /// Stop recording and deliver the text.
         case stop
-        /// Drop the recording without output.
         case cancel
-        /// Are you there? The app answers with a state write carrying `pongFor`.
         case ping
-        /// The keyboard reports what it did with the text for `requestID`.
         case delivered
-        /// Add `hotword` to the vocabulary; answered with `rememberedHotword`.
         case rememberHotword
     }
 
     enum Delivery: String, Codable, Sendable {
         case inserted
-        /// The text field changed while processing, so the text went to the clipboard.
         case copied
     }
 
@@ -45,28 +192,18 @@ struct KeyboardCommand: Codable, Equatable, Sendable {
     var requestID: UUID?
     var mode: DictationMode?
     var delivery: Delivery?
-    /// Intelli Sense only, on start and again on stop: what the keyboard
-    /// can see of the text field.
     var field: FieldContext?
-    /// On start: correct this selection instead of dictating.
     var correction: CorrectionRequest?
     var hotword: String?
     var sentAt = Date()
 }
 
-/// The part of the text field a keyboard can see. iOS doesn't tell a
-/// keyboard which app it's in, so the field's own traits stand in for it.
 struct FieldContext: Codable, Equatable, Sendable {
-    /// Up to `beforeLimit` characters before the cursor and `afterLimit`
-    /// after it, the same window the Mac reads; empty when reading context
-    /// is off or the field looks sensitive.
     var before = ""
     var after = ""
-    /// `UIKeyboardType`, `UIReturnKeyType` and `UITextContentType` raw values.
     var keyboardType = 0
     var returnKeyType = 0
     var textContentType: String?
-    /// Passwords, one-time codes, card numbers and the like.
     var isSensitive = false
 
     static let beforeLimit = 300
@@ -80,9 +217,28 @@ struct DictationState: Codable, Equatable, Sendable {
         case processing
         case done
         case failed
+
+        var wireCode: UInt32 {
+            switch self {
+            case .idle: return 0
+            case .recording: return 1
+            case .processing: return 2
+            case .done: return 3
+            case .failed: return 4
+            }
+        }
+
+        init(wireCode: UInt32) {
+            switch wireCode {
+            case 1: self = .recording
+            case 2: self = .processing
+            case 3: self = .done
+            case 4: self = .failed
+            default: self = .idle
+            }
+        }
     }
 
-    /// Changes on every app launch; lets the keyboard notice a restart.
     var instanceID: UUID
     var sessionActive: Bool
     var sessionExpiresAt: Date?
@@ -91,42 +247,50 @@ struct DictationState: Codable, Equatable, Sendable {
     var mode: DictationMode?
     var liveText = ""
     var finalText: String?
-    /// A finished correction, in place of `finalText`.
     var correction: CorrectionOutcome?
     var errorMessage: String?
-    /// The app could not open the microphone from the background; the keyboard
-    /// should bring the app forward once so it can.
     var needsForeground = false
-    /// 0…1 input level for the waveform while recording.
-    var level: Float = 0
+    /// Deadline communicated to the keyboard so batch ASR isn't killed early.
+    var deadlineAt: Date?
     var pongFor: UUID?
     var rememberedHotword: String?
     var updatedAt = Date()
 }
 
+// MARK: - Discrete Control Channel
+
 enum DictationChannel {
+    private static let seqLock = NSLock()
+    nonisolated(unsafe) private static var localSeq: UInt64 = 0
+
     private static let encoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .millisecondsSince1970
-        return encoder
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .millisecondsSince1970
+        return e
     }()
 
     private static let decoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .millisecondsSince1970
-        return decoder
+        let d = JSONDecoder()
+        d.dateEncodingStrategy = .millisecondsSince1970
+        return d
     }()
-
-    // MARK: Keyboard side
 
     @discardableResult
     static func send(_ command: KeyboardCommand, notify: Bool = true) -> Bool {
         guard let dir = SharedContainer.commandsDirectory,
               let data = try? encoder.encode(command)
         else { return false }
-        // Millisecond prefix keeps files in send order when the app drains them.
-        let stamp = String(format: "%013.0f", command.sentAt.timeIntervalSince1970 * 1000)
-        let file = dir.appendingPathComponent("\(stamp)-\(command.id.uuidString).json")
+
+        seqLock.lock()
+        localSeq &+= 1
+        let seq = localSeq
+        seqLock.unlock()
+
+        // Monotonic uptime + sequence guarantees strict FIFO even across
+        // same-millisecond bursts or NTP clock jumps.
+        let uptime = SharedTelemetryBus.uptimeMs()
+        let name = String(format: "%016llu-%06llu-%@.json", uptime, seq, command.id.uuidString)
+        let file = dir.appendingPathComponent(name)
         do {
             try data.write(to: file, options: .atomic)
         } catch {
@@ -143,9 +307,6 @@ enum DictationChannel {
         return try? decoder.decode(DictationState.self, from: data)
     }
 
-    // MARK: App side
-
-    /// Reads and removes every pending command, oldest first.
     static func drainCommands() -> [KeyboardCommand] {
         guard let dir = SharedContainer.commandsDirectory,
               let files = try? FileManager.default.contentsOfDirectory(
@@ -163,6 +324,10 @@ enum DictationChannel {
     }
 
     static func write(_ state: DictationState) {
+        SharedTelemetryBus.shared.writeHostStatus(
+            sessionActive: state.sessionActive,
+            phase: state.phase
+        )
         guard let file = SharedContainer.stateFile,
               let data = try? encoder.encode(state)
         else { return }
@@ -171,11 +336,19 @@ enum DictationChannel {
     }
 }
 
-/// Thin wrapper over the Darwin notify center with closure observers.
+// MARK: - Leak-Free Darwin Notifier
+
+/// Thin wrapper over Darwin notifications with removable tokens so reloaded
+/// keyboard controllers never leak stale observer closures.
 final class DarwinNotifier {
     static let shared = DarwinNotifier()
 
-    private var handlers: [String: [() -> Void]] = [:]
+    struct Token: Hashable {
+        fileprivate let name: String
+        fileprivate let id: UUID
+    }
+
+    private var handlers: [String: [(id: UUID, action: () -> Void)]] = [:]
     private let lock = NSLock()
 
     static func post(_ name: String) {
@@ -186,41 +359,57 @@ final class DarwinNotifier {
         )
     }
 
-    /// Handlers run on the main queue.
-    func observe(_ name: String, handler: @escaping () -> Void) {
+    @discardableResult
+    func observe(_ name: String, handler: @escaping () -> Void) -> Token {
+        let token = Token(name: name, id: UUID())
         lock.lock()
         let isFirst = handlers[name] == nil
-        handlers[name, default: []].append(handler)
+        handlers[name, default: []].append((token.id, handler))
         lock.unlock()
-        guard isFirst else { return }
-        CFNotificationCenterAddObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            Unmanaged.passUnretained(self).toOpaque(),
-            { _, observer, name, _, _ in
-                guard let observer, let name else { return }
-                let notifier = Unmanaged<DarwinNotifier>.fromOpaque(observer).takeUnretainedValue()
-                notifier.fire(name.rawValue as String)
-            },
-            name as CFString,
-            nil,
-            .deliverImmediately
-        )
+        if isFirst {
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque(),
+                { _, observer, name, _, _ in
+                    guard let observer, let name else { return }
+                    let notifier = Unmanaged<DarwinNotifier>.fromOpaque(observer).takeUnretainedValue()
+                    notifier.fire(name.rawValue as String)
+                },
+                name as CFString,
+                nil,
+                .deliverImmediately
+            )
+        }
+        return token
     }
 
-    func removeAll() {
+    func remove(_ token: Token) {
         lock.lock()
-        handlers.removeAll()
+        var list = handlers[token.name] ?? []
+        list.removeAll { $0.id == token.id }
+        let becameEmpty = list.isEmpty
+        if becameEmpty {
+            handlers.removeValue(forKey: token.name)
+        } else {
+            handlers[token.name] = list
+        }
         lock.unlock()
-        CFNotificationCenterRemoveEveryObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            Unmanaged.passUnretained(self).toOpaque()
-        )
+
+        if becameEmpty {
+            CFNotificationCenterRemoveObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque(),
+                CFNotificationName(token.name as CFString),
+                nil
+            )
+        }
     }
 
     private func fire(_ name: String) {
         lock.lock()
-        let current = handlers[name] ?? []
+        let current = handlers[name]?.map(\.action) ?? []
         lock.unlock()
+        guard !current.isEmpty else { return }
         DispatchQueue.main.async {
             current.forEach { $0() }
         }

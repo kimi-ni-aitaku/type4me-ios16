@@ -1,10 +1,12 @@
 import SwiftUI
 
-/// The punctuation key. A tap types a comma; flicking up types the full
-/// stop shown in the corner; holding opens the other marks and a switch
-/// between full-width and ASCII, picked by sliding along and letting go.
+/// Editorial Ink Punctuation Key with `@GestureState` touch safety.
+/// Tap = comma, flick up = full stop, hold = sliding punctuation strip + 中/英 switch.
 struct PunctuationKey: View {
     @ObservedObject var model: KeyboardModel
+    let palette: KBPalette
+
+    @GestureState private var isTouching = false
     @State private var touch: Touch?
     @State private var opening: Task<Void, Never>?
 
@@ -14,60 +16,58 @@ struct PunctuationKey: View {
         var selected = 0
     }
 
-    static let width: CGFloat = 56
+    static let width: CGFloat = 54
     private static let cell: CGFloat = 40
     private static let menuInset: CGFloat = 4
     private static let flick: CGFloat = 18
-    private static let holdDelay: Duration = .milliseconds(250)
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 12, style: .continuous) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Ink.keyRadius, style: .continuous) }
 
     var body: some View {
         let marks = model.punctuation
         face(marks)
-            .t4GlassSurface(in: shape, tint: KB.keyTint)
+            .background(palette.key, in: shape)
+            .overlay(shape.strokeBorder(palette.hairline, lineWidth: 0.75))
+            .shadow(color: palette.keyShadow, radius: 0, y: 1)
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isTouching) { _, state, _ in state = true }
                     .onChanged { changed($0, marks: marks) }
-                    .onEnded { _ in ended(marks: marks) }
+                    .onEnded { _ in ended(marks: marks, commit: true) }
             )
+            .t4OnChange(of: isTouching) { was, now in
+                if was, !now { ended(marks: marks, commit: false) }
+            }
             .overlay(alignment: .bottomLeading) {
                 if let touch, touch.menuOpen {
                     menu(marks, selected: touch.selected)
-                        .offset(y: -52)
-                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomLeading)))
+                        .offset(y: -50)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomLeading)))
                 }
             }
             .animation(.spring(response: 0.22, dampingFraction: 0.9), value: touch?.menuOpen)
-            .onDisappear { opening?.cancel() }
+            .onDisappear { opening?.cancel(); touch = nil }
             .accessibilityElement()
             .accessibilityLabel(L("标点", "Punctuation"))
             .accessibilityValue(marks.main)
-            .accessibilityHint(L("上滑输入句号，长按选择更多标点", "Flick up for a full stop, hold for more marks"))
+            .accessibilityHint(L("上滑输入句号，长按选择更多标点", "Flick up for full stop, hold for more"))
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { model.insert(marks.main) }
-            .accessibilityActions {
-                ForEach(marks.more, id: \.self) { mark in
-                    Button(mark) { model.insert(mark) }
-                }
-                Button(L("切换中英文标点", "Switch full-width and ASCII punctuation")) { model.togglePunctuationWidth() }
-            }
     }
 
     private func face(_ marks: (main: String, more: [String])) -> some View {
         let flicked = touch?.flicked == true
         return Text(flicked ? marks.more[0] : marks.main)
-            .font(.system(size: 18))
-            .foregroundStyle(KB.ink)
+            .font(.system(size: 18, weight: .regular))
+            .foregroundStyle(palette.ink)
             .frame(width: Self.width)
             .frame(maxHeight: .infinity)
-            // The corner mark says the key holds more, and what a flick types.
             .overlay(alignment: .topTrailing) {
                 Text(marks.more[0])
-                    .font(.system(size: 11))
-                    .foregroundStyle(KB.secondary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.secondary)
                     .opacity(flicked ? 0 : 1)
                     .padding(.top, 3)
-                    .padding(.trailing, 7)
+                    .padding(.trailing, 6)
             }
             .contentShape(shape)
     }
@@ -76,36 +76,33 @@ struct PunctuationKey: View {
         HStack(spacing: 0) {
             ForEach(Array(marks.more.enumerated()), id: \.offset) { index, mark in
                 Text(mark)
-                    .font(.system(size: 20))
-                    .foregroundStyle(index == selected ? KB.micGlyph : KB.ink)
-                    .frame(width: Self.cell, height: 44)
-                    .background {
-                        if index == selected { shape.fill(KB.ink) }
-                    }
+                    .font(.system(size: 19))
+                    .foregroundStyle(index == selected ? palette.pillForeground : palette.ink)
+                    .frame(width: Self.cell, height: 42)
+                    .background { if index == selected { shape.fill(palette.pillFill) } }
             }
-            // The last cell switches full-width and ASCII; the current one
-            // reads darker.
             let toggle = marks.more.count
             HStack(spacing: 1) {
-                Text("中").foregroundStyle(model.fullWidthPunctuation ? ink(toggle, selected) : dim(toggle, selected))
-                Text("/").foregroundStyle(dim(toggle, selected))
-                Text("英").foregroundStyle(model.fullWidthPunctuation ? dim(toggle, selected) : ink(toggle, selected))
+                Text("中").foregroundStyle(model.fullWidthPunctuation ? activeColor(toggle, selected) : dimColor(toggle, selected))
+                Text("/").foregroundStyle(dimColor(toggle, selected))
+                Text("英").foregroundStyle(model.fullWidthPunctuation ? dimColor(toggle, selected) : activeColor(toggle, selected))
             }
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: Self.cell, height: 44)
-                .background {
-                    if selected == marks.more.count { shape.fill(KB.ink) }
-                }
+            .font(.system(size: 12.5, weight: .medium))
+            .frame(width: Self.cell, height: 42)
+            .background { if selected == toggle { shape.fill(palette.pillFill) } }
         }
         .padding(Self.menuInset)
-        .background(KB.key, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+        .background(palette.key, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(palette.hairlineStrong, lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
         .fixedSize()
     }
 
-    private func ink(_ index: Int, _ selected: Int) -> Color { index == selected ? KB.micGlyph : KB.ink }
-    private func dim(_ index: Int, _ selected: Int) -> Color {
-        (index == selected ? KB.micGlyph : KB.ink).opacity(0.35)
+    private func activeColor(_ index: Int, _ selected: Int) -> Color {
+        index == selected ? palette.pillForeground : palette.ink
+    }
+    private func dimColor(_ index: Int, _ selected: Int) -> Color {
+        activeColor(index, selected).opacity(0.35)
     }
 
     private func changed(_ value: DragGesture.Value, marks: (main: String, more: [String])) {
@@ -113,7 +110,7 @@ struct PunctuationKey: View {
             touch = Touch()
             KeyFeedback.play(.character)
             opening = Task {
-                try? await Task.sleep(for: Self.holdDelay)
+                try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, touch?.flicked == false else { return }
                 touch?.menuOpen = true
                 KeyFeedback.playTick()
@@ -138,50 +135,54 @@ struct PunctuationKey: View {
         touch = current
     }
 
-    private func ended(marks: (main: String, more: [String])) {
+    private func ended(marks: (main: String, more: [String]), commit: Bool) {
         opening?.cancel()
-        defer { touch = nil }
-        guard let touch else { return }
-        if touch.menuOpen {
-            if touch.selected == marks.more.count {
+        opening = nil
+        guard let finished = touch else { return }
+        touch = nil
+        guard commit else { return }
+        if finished.menuOpen {
+            if finished.selected == marks.more.count {
                 model.togglePunctuationWidth()
             } else {
-                model.insert(marks.more[touch.selected])
+                model.insert(marks.more[finished.selected])
             }
         } else {
-            model.insert(touch.flicked ? marks.more[0] : marks.main)
+            model.insert(finished.flicked ? marks.more[0] : marks.main)
         }
     }
 }
 
-/// The space bar. A tap types a space; dragging sideways moves the cursor
-/// a character per step, like the system keyboard's trackpad.
+/// Editorial Ink Spacebar with `@GestureState`-safe horizontal cursor trackpad.
 struct SpaceKey: View {
     @ObservedObject var model: KeyboardModel
+    let palette: KBPalette
+
+    @GestureState private var isTouching = false
     @State private var pressed = false
     @State private var tracking = false
-    /// Where the last cursor step happened, in drag translation.
     @State private var anchor: CGFloat = 0
 
     private static let start: CGFloat = 10
     private static let step: CGFloat = 9
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 12, style: .continuous) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Ink.keyRadius, style: .continuous) }
 
     var body: some View {
         ZStack {
-            Text(L("空格", "space"))
-                .opacity(tracking ? 0 : 1)
-            Image(systemName: "arrow.left.and.right")
-                .opacity(tracking ? 1 : 0)
+            Text(L("空格", "space")).opacity(tracking ? 0 : 1)
+            Image(systemName: "arrow.left.and.right").opacity(tracking ? 1 : 0)
         }
-        .font(.system(size: 16))
-        .foregroundStyle(KB.ink)
+        .font(.system(size: 14.5, weight: .medium))
+        .foregroundStyle(palette.ink)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(shape)
-        .t4GlassSurface(in: shape, tint: KB.keyTint)
+        .background(palette.key, in: shape)
+        .overlay(shape.strokeBorder(palette.hairline, lineWidth: 0.75))
+        .shadow(color: palette.keyShadow, radius: 0, y: 1)
         .animation(.easeInOut(duration: 0.12), value: tracking)
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($isTouching) { _, state, _ in state = true }
                 .onChanged { value in
                     if !pressed {
                         pressed = true
@@ -205,6 +206,12 @@ struct SpaceKey: View {
                     tracking = false
                 }
         )
+        .t4OnChange(of: isTouching) { was, now in
+            if was, !now {
+                pressed = false
+                tracking = false
+            }
+        }
         .accessibilityElement()
         .accessibilityLabel(L("空格", "Space"))
         .accessibilityHint(L("左右拖动可以移动光标", "Drag sideways to move the cursor"))

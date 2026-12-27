@@ -5,15 +5,15 @@ final class KeyboardViewController: UIInputViewController {
     private var model: KeyboardModel!
     private var host: UIHostingController<KeyboardRootView>?
     private var heightConstraint: NSLayoutConstraint?
-    /// Tells this controller's lines apart from an earlier or later one's.
     let instance = String(UUID().uuidString.prefix(4))
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        KeyboardDiagnostics.controllerLoaded(instance, needsGlobe: needsInputModeSwitchKey, fullAccess: hasFullAccess)
+        if hasFullAccess {
+            SharedLog.add(L("键盘#\(instance) 启动（\(SharedLog.memorySummary)）", "Keyboard #\(instance) loaded (\(SharedLog.memorySummary))"))
+        }
         model = KeyboardModel(controller: self)
-        let root = KeyboardRootView(model: model)
-        let host = UIHostingController(rootView: root)
+        let host = UIHostingController(rootView: KeyboardRootView(model: model))
         host.view.translatesAutoresizingMaskIntoConstraints = false
         host.view.backgroundColor = .clear
         addChild(host)
@@ -27,106 +27,90 @@ final class KeyboardViewController: UIInputViewController {
         host.didMove(toParent: self)
         self.host = host
 
-        let height = view.heightAnchor.constraint(equalToConstant: KeyboardMetrics.height)
-        height.priority = .defaultHigh
-        height.isActive = true
-        heightConstraint = height
+        let constraint = view.heightAnchor.constraint(equalToConstant: KeyboardMetrics.height(for: traitCollection))
+        constraint.priority = .defaultHigh
+        constraint.isActive = true
+        heightConstraint = constraint
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        updateMetrics()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            self?.updateMetrics()
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        KeyboardDiagnostics.log(L("键盘#\(instance) 出现", "Keyboard #\(instance) appearing"))
+        updateMetrics()
         model.appeared()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        KeyboardDiagnostics.log(L("键盘#\(instance) 消失（\(model.phaseDescription)）", "Keyboard #\(instance) disappeared (\(model.phaseDescription))"))
         model.disappeared()
     }
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        KeyboardDiagnostics.memoryWarning(instance)
-    }
-
-    deinit {
-        SharedLog.add(L("键盘#\(instance) 释放", "Keyboard #\(instance) released"))
+        model.handleMemoryWarning()
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
         model.refreshSelection()
-        // Copying in the field itself shows up on the next cursor move.
         model.refreshClipboard()
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        model.syncAppearance()
         model.noteFieldChange()
         model.refreshReturnKey()
         model.refreshSelection()
         model.refreshClipboard()
     }
 
-    // MARK: - Proxy helpers used by the model
-
     var proxy: UITextDocumentProxy { textDocumentProxy }
 
-    /// Keyboards may open their own app (App Review 4.4.1), but
-    /// `UIApplication.shared` is unavailable to extensions, so the
-    /// application instance is found through the responder chain.
+    /// Opens the containing app via the responder chain with correct ObjC block ABI.
     func openContainingApp(_ url: URL) {
         var responder: UIResponder? = self
         let selector = NSSelectorFromString("openURL:options:completionHandler:")
         while let current = responder {
             if let application = current as? UIApplication, application.responds(to: selector) {
-                typealias OpenURL = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, Any?) -> Void
-                let implementation = application.method(for: selector)
-                let open = unsafeBitCast(implementation, to: OpenURL.self)
-                open(application, selector, url as NSURL, NSDictionary(), nil)
+                typealias OpenURL = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, (@convention(block) (Bool) -> Void)?) -> Void
+                let imp = application.method(for: selector)
+                let fn = unsafeBitCast(imp, to: OpenURL.self)
+                fn(application, selector, url as NSURL, NSDictionary(), nil)
                 return
             }
             responder = current.next
         }
+        if hasFullAccess {
+            SharedLog.add(L("键盘#\(instance) 无法找到 UIApplication 跳转链接", "Keyboard #\(instance) couldn't locate UIApplication for openURL"))
+        }
+    }
+
+    private func updateMetrics() {
+        let h = KeyboardMetrics.height(for: traitCollection)
+        if heightConstraint?.constant != h {
+            heightConstraint?.constant = h
+        }
+        model?.isCompactHeight = (traitCollection.verticalSizeClass == .compact)
     }
 }
 
 enum KeyboardMetrics {
-    static let height: CGFloat = 268
-}
+    static let portraitHeight: CGFloat = 248
+    static let landscapeHeight: CGFloat = 188
 
-/// The strip the keys and mic use. On a screen that is regular both ways
-/// (iPhone Duo open) they keep a phone keyboard's width instead of spreading
-/// across the display, and while the device is partly folded they step to
-/// one side of the fold so the mic never rests in the crease.
-struct KeyboardLane: Equatable {
-    var minX: CGFloat
-    var width: CGFloat
-
-    static let maxWidth: CGFloat = 560
-
-    init(proxy: GeometryProxy, wide: Bool) {
-        let full = proxy.size.width
-        guard wide, full > Self.maxWidth else {
-            minX = 0
-            width = full
-            return
-        }
-        guard let fold = FoldGeometry.verticalFold(in: proxy, includeInactive: false) else {
-            width = Self.maxWidth
-            minX = (full - width) / 2
-            return
-        }
-        // The roomier side, the trailing one when they match.
-        let leadingRoom = fold.minX
-        let trailingRoom = full - fold.maxX
-        if trailingRoom >= leadingRoom {
-            width = min(Self.maxWidth, trailingRoom)
-            minX = fold.maxX + (trailingRoom - width) / 2
-        } else {
-            width = min(Self.maxWidth, leadingRoom)
-            minX = (leadingRoom - width) / 2
-        }
+    static func height(for traits: UITraitCollection) -> CGFloat {
+        traits.verticalSizeClass == .compact ? landscapeHeight : portraitHeight
     }
 }

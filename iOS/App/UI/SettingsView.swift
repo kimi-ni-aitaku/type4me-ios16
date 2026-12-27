@@ -1,7 +1,6 @@
 import SwiftUI
 import Type4MeTransferCore
 
-/// Pages under Settings. Value based, so Home can open one directly.
 enum SettingsRoute: Hashable {
     case asr, llm, modes, hotwords, snippets, appIcon, diagnostics
 
@@ -10,21 +9,21 @@ enum SettingsRoute: Hashable {
         case .asr: ASRSettingsView()
         case .llm: LLMSettingsView()
         case .modes: ModeSettingsView()
-        case .hotwords: HotwordSettingsView()
-        case .snippets: SnippetSettingsView()
+        case .hotwords: VocabularyStudioView(selectedTab: .hotwords, embeddedInNavigation: true)
+        case .snippets: VocabularyStudioView(selectedTab: .snippets, embeddedInNavigation: true)
         case .appIcon: AppIconSettingsView()
         case .diagnostics: DiagnosticsView()
         }
     }
 }
 
+/// Editorial Ink Settings: unified archival paper aesthetic matching HomeView,
+/// zero Keychain reads on idle renders, and automatic post-sync state refresh.
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var session: VoiceSession
-    @EnvironmentObject private var log: DiagnosticsLog
     @EnvironmentObject private var history: HistoryStore
     @ObservedObject private var modes = ModeStore.shared
-    @ObservedObject private var vocabulary = VocabularyStore.shared
     @ObservedObject private var appIcon = AppIconStore.shared
 
     @State private var timeout = AppSettings.sessionTimeoutMinutes
@@ -32,467 +31,532 @@ struct SettingsView: View {
     @State private var keySounds = SharedSettings.keySounds
     @State private var keyboardClipboard = SharedSettings.keyboardClipboard
     @State private var intelliSenseContext = SharedSettings.intelliSenseContext
-    @State private var confirmClear = false
-    @State private var confirmClearHistory = false
     @State private var language = AppLanguage.override?.rawValue ?? "system"
     @State private var cjkSpacing = TextOutputSettings.cjkSpacing
     @State private var trailingPunctuation = TextOutputSettings.trailingPunctuation
     @State private var cornerQuotes = TextOutputSettings.cornerQuotes
+    @State private var confirmClearConfig = false
+    @State private var confirmClearHistory = false
+    @State private var modeNotice: String?
 
     var body: some View {
-        Form {
-            // The title sits in the content, as Home's wordmark does, so both
-            // tabs scroll under the same soft fade. Pages pushed from here
-            // keep their navigation bar for the back button.
-            Section {
-                Text(L("设置", "Settings"))
-                    .font(.system(size: 31, weight: .heavy))
-                    .foregroundStyle(T4.ink)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text(L("模型与设置", "Settings"))
+                    .font(Ink.serif(28, weight: .bold))
+                    .foregroundStyle(Ink.primary)
+                    .padding(.top, 8)
                     .accessibilityAddTraits(.isHeader)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 0, trailing: 0))
+
+                servicesSection
+                modesSection
+                syncSection
+                textOutputSection
+                keyboardSection
+                standbyAndPrivacySection
+                generalSection
+                dangerSection
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 96)
+        }
+        .scrollIndicators(.hidden)
+        .background(Ink.paper.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .t4OnChange(of: model.configVersion) { _, _ in syncLocalState() }
+        .alert(L("清除所有配置？", "Clear all configuration?"), isPresented: $confirmClearConfig) {
+            Button(L("清除", "Clear"), role: .destructive) {
+                session.endSession(reason: L("清除配置", "configuration cleared"))
+                ConfigStore.clearAll()
+                VocabularyStore.shared.clear()
+                ModeStore.shared.resetToDefaults()
+                AppSettings.syncedFromMac = false
+                model.configVersion += 1
+            }
+            Button(L("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("将删除已保存的语音识别、处理模型、热词与片段替换。", "Removes saved speech services, text models, hotwords and snippets."))
+        }
+        .alert(L("清空全部听写记录？", "Clear all dictation history?"), isPresented: $confirmClearHistory) {
+            Button(L("清空", "Clear"), role: .destructive) { history.clear() }
+            Button(L("取消", "Cancel"), role: .cancel) {}
+        }
+    }
+
+    private func syncLocalState() {
+        cjkSpacing = TextOutputSettings.cjkSpacing
+        trailingPunctuation = TextOutputSettings.trailingPunctuation
+        cornerQuotes = TextOutputSettings.cornerQuotes
+        timeout = AppSettings.sessionTimeoutMinutes
+    }
+
+    // MARK: - Sections
+
+    private var servicesSection: some View {
+        let asr = ConfigStore.asr
+        let llm = ConfigStore.llm
+        return VStack(alignment: .leading, spacing: 8) {
+            EditorialSectionHeader(title: L("识别与处理引擎", "Speech & Text Models"))
+            VStack(spacing: 0) {
+                navRow(
+                    route: .asr,
+                    symbol: "waveform",
+                    title: L("语音识别服务", "Speech Service"),
+                    subtitle: asr.map { "\(ProviderNames.asr($0.provider)) · \(PhoneASR.summary(for: $0))" } ?? L("未配置", "Not set up"),
+                    ok: SharedSettings.asrConfigured
+                )
+                Hairline()
+                navRow(
+                    route: .llm,
+                    symbol: "text.bubble",
+                    title: L("文本润色模型", "Text Model"),
+                    subtitle: llm.map { "\(ProviderNames.llm($0.provider)) · \($0.fields["model"] ?? "")" } ?? L("未配置（仅使用快速原文）", "Optional"),
+                    ok: SharedSettings.llmConfigured
+                )
+            }
+            .editorialCard(padding: 0)
+        }
+    }
+
+    private var modesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            EditorialSectionHeader(title: L("键盘模式", "Keyboard Modes")) {
+                Button(L("管理与排序", "Manage")) {
+                    model.settingsPath.append(.modes)
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Ink.primary)
             }
 
-            Section {
-                NavigationLink(value: SettingsRoute.asr) {
-                    serviceRow(
-                        symbol: "waveform",
-                        title: L("识别服务", "Speech Service"),
-                        value: ConfigStore.asr.map(asrSummary),
-                        ok: SharedSettings.asrConfigured
-                    )
-                }
-                NavigationLink(value: SettingsRoute.llm) {
-                    serviceRow(
-                        symbol: "text.bubble",
-                        title: L("处理模型", "Text Model"),
-                        value: ConfigStore.llm.map { "\(ProviderNames.llm($0.provider)) · \($0.fields["model"] ?? "")" },
-                        ok: SharedSettings.llmConfigured
-                    )
-                }
-            } header: {
-                Text(L("识别与处理", "Speech & Text"))
-            } footer: {
-                Text(serviceFooter)
-            }
-
-            MyModesSection()
-
-            Section {
-                NavigationLink(value: SettingsRoute.hotwords) {
-                    LabeledContent(L("热词", "Hotwords")) {
-                        Text(L("\(vocabulary.hotwords.count) 个", "\(vocabulary.hotwords.count)"))
+            VStack(spacing: 0) {
+                ForEach(Array(modes.modes.enumerated()), id: \.element.id) { idx, mode in
+                    if idx > 0 { Hairline() }
+                    Button {
+                        if !modes.setOnKeyboard(!mode.onKeyboard, id: mode.id) {
+                            modeNotice = L("键盘上至少保留 1 个模式。", "Keep at least one mode on the keyboard.")
+                        } else {
+                            modeNotice = nil
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: mode.onKeyboard ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 18))
+                                .foregroundStyle(mode.onKeyboard ? Ink.forest : Ink.hairlineStrong)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(mode.displayName)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(Ink.primary)
+                                if !mode.isBuiltIn {
+                                    Text(L("自定义模式", "Custom"))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(Ink.tertiary)
+                                }
+                            }
+                            Spacer()
+                            if mode.onKeyboard {
+                                T4Badge(text: L("键盘显示", "On Keyboard"), tint: Ink.forest, fill: Ink.forestSoft)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
-                NavigationLink(value: SettingsRoute.snippets) {
-                    LabeledContent(L("片段替换", "Snippets")) {
-                        Text(L("\(vocabulary.snippets.count) 条", "\(vocabulary.snippets.count)"))
-                    }
-                }
-            } header: {
-                Text(L("词汇", "Vocabulary"))
-            } footer: {
-                Text(L(
-                    "热词帮识别服务认准专有名词，片段替换把说出的触发词换成固定内容。",
-                    "Hotwords help the speech service get names and terms right; snippets swap a spoken trigger for fixed text."
-                ))
             }
+            .editorialCard(padding: 0)
 
-            Section {
-                Picker(L("盘古之白", "Pangu Spacing"), selection: $cjkSpacing) {
+            if let modeNotice {
+                Text(modeNotice)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Ink.vermilion)
+                    .padding(.horizontal, 4)
+            }
+        }
+    }
+
+    private var syncSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            EditorialSectionHeader(title: L("从 Mac 同步", "Mac Sync"))
+            Button { model.openScanner() } label: {
+                HStack(spacing: 12) {
+                    T4IconBadge(symbol: "qrcode.viewfinder")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("扫码同步 Mac 配置", "Scan Mac QR Code"))
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Ink.primary)
+                        Text(L("同步识别服务、润色模型、模式与词库", "Sync ASR, LLM, modes and vocabulary"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Ink.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Ink.tertiary)
+                }
+                .padding(14)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .editorialCard(padding: 0)
+        }
+    }
+
+    private var textOutputSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            EditorialSectionHeader(title: L("文本排版", "Typography & Output"))
+            VStack(spacing: 0) {
+                pickerRow(L("盘古之白", "Pangu Spacing"), selection: $cjkSpacing) {
                     ForEach(CJKSpacingMode.allCases, id: \.self) { Text(TextOutputSettings.name($0)).tag($0) }
                 }
-                Picker(L("去句末标点", "Strip Trailing Punctuation"), selection: $trailingPunctuation) {
+                .t4OnChange(of: cjkSpacing) { _, val in TextOutputSettings.cjkSpacing = val }
+
+                Hairline()
+                pickerRow(L("去句末标点", "Trailing Punctuation"), selection: $trailingPunctuation) {
                     ForEach([TrailingPunctuationMode.off, .period, .all], id: \.self) { Text(TextOutputSettings.name($0)).tag($0) }
                 }
-                Toggle(L("用『』代替‘’", "Use 『』 for ‘’"), isOn: $cornerQuotes)
-            } header: {
-                Text(L("文本输出", "Text Output"))
-            } footer: {
-                Text(L(
-                    "盘古之白会在中文和英文、数字之间加空格。每个模式还能在模式设置里单独指定标点。",
-                    "Pangu spacing puts a space between Chinese and Latin letters or digits. Each mode can also set its own punctuation in its settings."
-                ))
-            }
+                .t4OnChange(of: trailingPunctuation) { _, val in TextOutputSettings.trailingPunctuation = val }
 
-            Section {
-                Button { model.showsScanner = true } label: {
-                    actionRow(
-                        symbol: "qrcode.viewfinder",
-                        title: L("扫码同步", "Scan to Sync"),
-                        detail: L(
-                            "在 Mac 版 Type4Me 的侧边栏打开「手机版」，对准二维码",
-                            "In Type4Me on your Mac, open Mobile in the sidebar and point at the code"
-                        )
-                    )
-                }
-            } header: {
-                Text(L("从 Mac 同步", "Sync from Mac"))
-            } footer: {
-                Text(L(
-                    "识别服务、处理模型、模式、词汇和文本输出都可以从 Mac 同步。",
-                    "Speech services, text models, modes, vocabulary and text output can all sync from your Mac."
-                ))
+                Hairline()
+                toggleRow(L("用『』代替‘’", "Use 『』 for ‘’"), isOn: $cornerQuotes)
+                    .t4OnChange(of: cornerQuotes) { _, val in TextOutputSettings.cornerQuotes = val }
             }
+            .editorialCard(padding: 0)
+        }
+    }
 
-            Section {
-                Toggle(L("按键震动", "Key Haptics"), isOn: $keyHaptics)
+    private var keyboardSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            EditorialSectionHeader(title: L("键盘手感", "Keyboard"))
+            VStack(spacing: 0) {
+                toggleRow(L("按键震动", "Key Haptics"), isOn: $keyHaptics)
                     .t4OnChange(of: keyHaptics) { _, on in SharedSettings.keyHaptics = on }
-                Toggle(L("按键音", "Key Sounds"), isOn: $keySounds)
+                Hairline()
+                toggleRow(L("按键音", "Key Sounds"), isOn: $keySounds)
                     .t4OnChange(of: keySounds) { _, on in SharedSettings.keySounds = on }
-                Toggle(L("键盘快捷粘贴", "Keyboard Quick Paste"), isOn: $keyboardClipboard)
+                Hairline()
+                toggleRow(L("剪贴板快捷粘贴", "Clipboard Quick Paste"), isOn: $keyboardClipboard)
                     .t4OnChange(of: keyboardClipboard) { _, on in SharedSettings.keyboardClipboard = on }
-            } header: {
-                Text(L("键盘", "Keyboard"))
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L(
-                        "复制的文字会出现在键盘顶部，点一下就能粘贴。",
-                        "Copied text appears at the top of the keyboard. Tap it to paste."
-                    ))
-                    // iOS asks before every read until the user allows
-                    // pasting from other apps, a switch only Settings has.
-                    if keyboardClipboard {
-                        Text(L(
-                            "如果每次都弹出「允许粘贴」，请到系统设置里把「从其他 App 粘贴」改为「允许」。",
-                            "If iOS asks to allow pasting every time, set Paste from Other Apps to Allow in Settings."
-                        ))
-                        Button(L("前往设置", "Open Settings")) {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                        }
-                        .font(.footnote.weight(.semibold))
-                    }
-                }
             }
+            .editorialCard(padding: 0)
 
-            Section {
-                Picker(L("闲置多久后结束", "End After Idle"), selection: $timeout) {
+            if keyboardClipboard {
+                HStack {
+                    Text(L("如需免弹窗粘贴，请在系统设置开启「允许从其他 App 粘贴」。", "Allow 'Paste from Other Apps' in iOS Settings to skip prompts."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Ink.secondary)
+                    Spacer()
+                    Button(L("去设置", "Settings")) { AppLinks.openSystemSettings() }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Ink.primary)
+                }
+                .padding(.horizontal, 4)
+            }
+        }
+    }
+
+    private var standbyAndPrivacySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            EditorialSectionHeader(title: L("后台待命与隐私", "Standby & Privacy"))
+            VStack(spacing: 0) {
+                pickerRow(L("闲置自动关闭", "Idle Timeout"), selection: $timeout) {
                     Text(L("15 分钟", "15 min")).tag(15)
                     Text(L("1 小时", "1 hour")).tag(60)
                     Text(L("4 小时", "4 hours")).tag(240)
                     Text(L("一直待命", "Always On")).tag(0)
                 }
-            } header: {
-                Text(L("后台待命", "Background Standby"))
-            }
+                .t4OnChange(of: timeout) { _, mins in AppSettings.sessionTimeoutMinutes = mins }
 
-            Section {
-                Toggle(L("读取输入框上下文", "Read Field Context"), isOn: $intelliSenseContext)
+                Hairline()
+                toggleRow(L("读取输入框上下文", "Read Field Context"), isOn: $intelliSenseContext)
                     .t4OnChange(of: intelliSenseContext) { _, on in SharedSettings.intelliSenseContext = on }
-                if !AppSettings.aiConsentKeys.isEmpty {
-                    Button(L("撤回第三方 AI 服务授权", "Withdraw Third-Party AI Permission"), role: .destructive) {
-                        model.revokeAIConsent()
-                    }
-                }
-            } header: {
-                Text(L("隐私", "Privacy"))
-            } footer: {
-                Text(privacyFooter)
-            }
 
-            Section(L("通用", "General")) {
-                Picker(L("语言", "Language"), selection: $language) {
+                if !AppSettings.aiConsentKeys.isEmpty {
+                    Hairline()
+                    Button(role: .destructive) {
+                        model.revokeAIConsent()
+                    } label: {
+                        Text(L("撤回第三方 AI 服务授权", "Withdraw AI Service Consent"))
+                            .font(.system(size: 15))
+                            .foregroundStyle(Ink.vermilion)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .editorialCard(padding: 0)
+        }
+    }
+
+    private var generalSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            EditorialSectionHeader(title: L("通用与诊断", "General"))
+            VStack(spacing: 0) {
+                pickerRow(L("界面语言", "Language"), selection: $language) {
                     Text(L("跟随系统", "System")).tag("system")
                     Text("中文").tag(AppLanguage.zh.rawValue)
                     Text("English").tag(AppLanguage.en.rawValue)
                 }
+                .t4OnChange(of: language) { _, raw in
+                    model.setLanguage(raw == "system" ? nil : AppLanguage(rawValue: raw))
+                }
+
                 if appIcon.isSupported {
-                    NavigationLink(value: SettingsRoute.appIcon) {
-                        LabeledContent(L("应用图标", "App Icon"), value: appIcon.current.title)
-                    }
+                    Hairline()
+                    navRow(route: .appIcon, symbol: "app.badge", title: L("应用图标", "App Icon"), subtitle: appIcon.current.title, ok: nil)
                 }
-                Button(L("打开系统设置", "Open iOS Settings")) {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+
+                Hairline()
+                navRow(route: .diagnostics, symbol: "waveform.path.ecg", title: L("诊断日志", "Diagnostics"), subtitle: SharedLog.memorySummary, ok: nil)
+            }
+            .editorialCard(padding: 0)
+        }
+    }
+
+    private var dangerSection: some View {
+        VStack(spacing: 0) {
+            if !history.entries.isEmpty {
+                Button(role: .destructive) { confirmClearHistory = true } label: {
+                    Text(L("清空全部听写记录", "Clear Dictation History"))
+                        .font(.system(size: 15))
+                        .foregroundStyle(Ink.vermilion)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
                 }
+                .buttonStyle(.plain)
+                Hairline()
             }
-
-            Section(L("关于", "About")) {
-                Link(L("帮助与反馈", "Help & Feedback"), destination: AppLinks.support)
-                Link(L("隐私政策", "Privacy Policy"), destination: AppLinks.privacyPolicy)
-                NavigationLink(L("诊断记录", "Diagnostics"), value: SettingsRoute.diagnostics)
-                LabeledContent(L("版本", "Version"), value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+            Button(role: .destructive) { confirmClearConfig = true } label: {
+                Text(L("重置全部配置与词库", "Reset All Configuration"))
+                    .font(.system(size: 15))
+                    .foregroundStyle(Ink.vermilion)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
             }
-
-            Section(L("清除数据", "Erase Data")) {
-                Button(L("清空历史", "Clear History"), role: .destructive) { confirmClearHistory = true }
-                Button(L("删除识别、处理配置和模式", "Delete Speech, Text Setup & Modes"), role: .destructive) { confirmClear = true }
-                    .disabled(ConfigStore.asr == nil && ConfigStore.llm == nil && modes.isDefault)
-            }
+            .buttonStyle(.plain)
         }
-        .scrollContentBackground(.hidden)
-        .background(DottedCanvas())
-        .navigationTitle(L("设置", "Settings"))
-        // Kept for the back button only. Inline, so the hidden bar's large
-        // title doesn't change the insets mid-bounce at the top.
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .navigationBar)
-        // Re-read the Keychain-backed rows after an import or an edit.
-        .id(model.configVersion)
-        .t4OnChange(of: timeout) { _, value in AppSettings.sessionTimeoutMinutes = value }
-        .t4OnChange(of: language) { _, value in model.setLanguage(AppLanguage(rawValue: value)) }
-        .t4OnChange(of: cjkSpacing) { _, value in TextOutputSettings.cjkSpacing = value }
-        .t4OnChange(of: trailingPunctuation) { _, value in TextOutputSettings.trailingPunctuation = value }
-        .t4OnChange(of: cornerQuotes) { _, value in TextOutputSettings.cornerQuotes = value }
-        .alert(L("清空全部历史？", "Clear all history?"), isPresented: $confirmClearHistory) {
-            Button(L("取消", "Cancel"), role: .cancel) {}
-            Button(L("清空", "Clear"), role: .destructive) { history.clear() }
-        } message: {
-            Text(L("这台 iPhone 上的所有听写记录都会删除，无法恢复。", "Every dictation on this iPhone will be deleted. This can't be undone."))
-        }
-        .alert(L("删除识别、处理配置和模式？", "Delete the speech and text setup and modes?"), isPresented: $confirmClear) {
-            Button(L("取消", "Cancel"), role: .cancel) {}
-            Button(L("删除", "Delete"), role: .destructive) {
-                session.endSession(reason: L("删除配置", "setup deleted"))
-                ConfigStore.clearAll()
-                modes.resetToDefaults()
-                // Bring the import card back on Home for the next setup.
-                AppSettings.syncedFromMac = false
-                model.configVersion += 1
-            }
-        } message: {
-            Text(L(
-                "识别服务和处理模型的密钥会从这台 iPhone 上删除；自己建的和从 Mac 同步的模式也会删除，内置模式恢复默认。之后需要重新填写或从 Mac 同步。",
-                "The speech service and text model keys will be removed from this iPhone. Modes you made or synced from your Mac are deleted too, and the built-in modes go back to their defaults. You'll need to set things up again or sync from your Mac."
-            ))
-        }
+        .editorialCard(padding: 0)
     }
 
-    private func asrSummary(_ endpoint: Type4MeTransferPayload.Endpoint) -> String {
-        let summary = PhoneASR.summary(for: endpoint)
-        let name = ProviderNames.asr(endpoint.provider)
-        return summary.isEmpty ? name : "\(name) · \(summary)"
-    }
+    // MARK: - Row Builders
 
-    private var privacyFooter: String {
-        let context = L(
-            "打开后，光标前后的少量文字（前 300 字、后 100 字）会一起发给处理模型，帮助校正专有词和语气。密码、验证码、银行卡输入框不读取。",
-            "When on, a little text around the cursor (300 characters before, 100 after) goes to the text model with your words, to get names and tone right. Password, one-time-code and card fields are never read."
-        )
-        guard !AppSettings.aiConsentKeys.isEmpty else { return context }
-        return context + L(
-            "撤回授权会关闭语音会话，下次听写前重新询问。",
-            " Withdrawing ends the voice session; you'll be asked again before the next dictation."
-        )
-    }
-
-    private var serviceFooter: String {
-        guard let meta = ConfigStore.meta else {
-            return L("可以直接在这里填写，也可以从 Mac 导入。每项里都能测试连接。", "Fill them in here or import them from your Mac. Each one has a connection test.")
-        }
-        let locale = AppLanguage.current.locale
-        if let edited = meta.editedAt {
-            let date = edited.formatted(.dateTime.month(.defaultDigits).day().hour().minute().locale(locale))
-            return L("\(date) 在 iPhone 上修改。", "Edited on this iPhone · \(date).")
-        }
-        let source = meta.sourceName ?? "Mac"
-        let date = meta.importedAt.formatted(.dateTime.month(.defaultDigits).day().hour().minute().locale(locale))
-        return L("\(source) · \(date) 导入。", "Imported from \(source) · \(date).")
-    }
-
-    private func serviceRow(symbol: String, title: String, value: String?, ok: Bool) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(T4.ink)
-                .frame(width: 30, height: 30)
-                .t4GlassSurface(in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).foregroundStyle(T4.ink)
-                Text(value ?? L("未配置", "Not set up"))
-                    .font(.system(size: 13))
-                    .foregroundStyle(T4.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 8)
-            Circle()
-                .fill(ok ? T4.success : T4.ink.opacity(0.18))
-                .frame(width: 8, height: 8)
-                .accessibilityLabel(ok ? L("已配置", "Set up") : L("未配置", "Not set up"))
-        }
-    }
-
-    private func actionRow(symbol: String, title: String, detail: String) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(T4.ink)
-                .frame(width: 30, height: 30)
-                .t4GlassSurface(in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).foregroundStyle(T4.ink)
-                Text(detail)
-                    .font(.system(size: 13))
-                    .foregroundStyle(T4.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(T4.tertiary)
-        }
-        .contentShape(Rectangle())
-    }
-}
-
-/// The keyboard's default mode, moved here from Home. Picks among the modes
-/// on the keyboard; the keyboard's top bar still switches at any time.
-struct MyModesSection: View {
-    @ObservedObject private var modes = ModeStore.shared
-    @State private var selected = SharedSettings.selectedMode
-
-    var body: some View {
-        Section {
-            ForEach(DictationMode.keyboardOrder) { mode in
-                row(mode)
-            }
-        } header: {
-            HStack {
-                Text(L("我的模式", "My Modes"))
-                Spacer()
-                NavigationLink(L("管理", "Manage"), value: SettingsRoute.modes)
-                    .font(.system(size: 13, weight: .medium))
-                    .textCase(nil)
-            }
-        } footer: {
-            Text(L("键盘默认用哪个，也可以在键盘顶部随时切换。", "Choose the keyboard's default. You can switch anytime at the top of the keyboard."))
-        }
-        .onAppear { selected = SharedSettings.selectedMode }
-        .t4OnChange(of: modes.modes) { _, _ in selected = SharedSettings.selectedMode }
-    }
-
-    private func row(_ mode: DictationMode) -> some View {
-        let available = !mode.usesLLM || SharedSettings.llmConfigured
-        // The keyboard falls back to 快速 when the text model is missing.
-        let effective = (!selected.usesLLM || SharedSettings.llmConfigured) ? selected : .quick
-        let isSelected = effective == mode
-        return Button {
-            guard available else { return }
-            SharedSettings.selectedMode = mode
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { selected = mode }
-        } label: {
+    private func navRow(route: SettingsRoute, symbol: String, title: String, subtitle: String, ok: Bool?) -> some View {
+        Button { model.settingsPath.append(route) } label: {
             HStack(spacing: 12) {
-                Image(systemName: mode.symbol)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(T4.ink.opacity(available ? 1 : 0.4))
-                    .frame(width: 34, height: 34)
-                    .t4GlassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                T4IconBadge(symbol: symbol, size: 32)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(mode.title)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(T4.ink.opacity(available ? 1 : 0.4))
-                        T4Badge(text: mode.kind == .custom ? L("自定义", "Custom") : L("内置", "Built-in"))
-                    }
-                    Text(available ? mode.summary : L("需要先导入处理模型", "Import a text model first"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(T4.tertiary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(title)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Ink.primary)
+                    Text(subtitle)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(ok == false ? Ink.vermilion : Ink.secondary)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 21))
-                    .foregroundStyle(isSelected ? T4.ink : T4.ink.opacity(0.2))
-                    .t4SymbolReplace()
+                if let ok {
+                    Circle()
+                        .fill(ok ? Ink.forest : Ink.hairlineStrong)
+                        .frame(width: 7, height: 7)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Ink.tertiary)
             }
-            .padding(.vertical, 4)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!available)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .font(.system(size: 15))
+            .tint(Ink.forest)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+    }
+
+    private func pickerRow<V: Hashable, Content: View>(
+        _ title: String,
+        selection: Binding<V>,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 15))
+                .foregroundStyle(Ink.primary)
+            Spacer()
+            Picker(title, selection: selection) { content() }
+                .labelsHidden()
+                .tint(Ink.secondary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
     }
 }
 
-struct DiagnosticsView: View {
-    @EnvironmentObject private var log: DiagnosticsLog
+// MARK: - App Icon Picker (SE-safe, loading indicator, error banner)
 
-    enum Source: Hashable { case app, all }
+struct AppIconSettingsView: View {
+    @ObservedObject private var store = AppIconStore.shared
+    @State private var pending: AppIconChoice?
+    @State private var errorMessage: String?
 
-    @State private var source: Source = .all
-    /// The shared file's lines, newest first; both processes write to it.
-    @State private var sharedLines: [String] = []
-    /// The whole shared file as last read, for copy and share.
-    @State private var sharedText = ""
-    @State private var confirmsClear = false
+    private let columns = [GridItem(.adaptive(minimum: 74), spacing: 12)]
 
     var body: some View {
-        List {
-            Section {
-                Picker(L("来源", "Source"), selection: $source) {
-                    Text(L("全部（含键盘）", "All (with keyboard)")).tag(Source.all)
-                    Text(L("仅本次 App", "This app run")).tag(Source.app)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Ink.vermilion)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Ink.vermilionSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .pickerStyle(.segmented)
-                .listRowBackground(Color.clear)
-            }
-            switch source {
-            case .app:
-                ForEach(log.lines) { line in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(line.date, style: .time).font(.system(size: 11)).foregroundStyle(T4.secondary)
-                        Text(line.text).font(.system(size: 14))
+
+                ForEach(AppIconChoice.Group.allCases) { group in
+                    VStack(alignment: .leading, spacing: 10) {
+                        EditorialSectionHeader(title: group.title)
+                        LazyVGrid(columns: columns, spacing: 14) {
+                            ForEach(group.choices) { choice in
+                                iconTile(choice)
+                            }
+                        }
+                        .editorialCard(padding: 16)
                     }
-                }
-            case .all:
-                ForEach(Array(sharedLines.enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(line.contains("⚠️") ? Color.orange : Color.primary)
-                        .textSelection(.enabled)
                 }
             }
+            .padding(20)
         }
-        .navigationTitle(L("诊断记录", "Diagnostics"))
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Menu {
-                    Button {
-                        reload()
-                        UIPasteboard.general.string = source == .app ? log.exportText : sharedText
-                    } label: {
-                        Label(L("复制", "Copy"), systemImage: "doc.on.doc")
-                    }
-                    ShareLink(item: source == .app ? log.exportText : sharedText) {
-                        Label(L("分享", "Share"), systemImage: "square.and.arrow.up")
-                    }
-                    Button { reload() } label: {
-                        Label(L("刷新", "Refresh"), systemImage: "arrow.clockwise")
-                    }
-                    Button(role: .destructive) {
-                        confirmsClear = true
-                    } label: {
-                        Label(L("清空键盘与 App 记录", "Clear keyboard and app log"), systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-            }
-        }
-        .confirmationDialog(L("清空诊断记录？", "Clear the diagnostics log?"), isPresented: $confirmsClear, titleVisibility: .visible) {
-            Button(L("清空", "Clear"), role: .destructive) {
-                SharedLog.clear()
-                reload()
-            }
-        }
-        .refreshable { reload() }
-        .onAppear { reload() }
-        .overlay {
-            if (source == .app ? log.lines.isEmpty : sharedLines.isEmpty) {
-                Text(L("还没有记录", "Nothing logged yet")).foregroundStyle(T4.secondary)
-            }
-        }
+        .editorialPage(title: L("应用图标", "App Icon"))
     }
 
-    private func reload() {
-        // The last 1,500 lines are plenty to read on a phone; copy and share
-        // carry the whole file.
-        sharedText = SharedLog.readAll()
-        sharedLines = sharedText
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .suffix(1_500)
-            .reversed()
-            .map(String.init)
+    private func iconTile(_ choice: AppIconChoice) -> some View {
+        let selected = store.current == choice
+        let loading = pending == choice
+        return Button {
+            guard pending == nil else { return }
+            pending = choice
+            errorMessage = nil
+            Task {
+                do { try await store.select(choice) } catch { errorMessage = error.localizedDescription }
+                pending = nil
+            }
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    choice.preview
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 58, height: 58)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .strokeBorder(selected ? Ink.primary : Ink.hairline, lineWidth: selected ? 2.5 : 0.75)
+                        )
+                    if loading {
+                        ProgressView()
+                            .tint(.white)
+                            .padding(10)
+                            .background(.black.opacity(0.45), in: Circle())
+                    }
+                }
+                Text(choice.shortTitle)
+                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Ink.primary : Ink.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(pending != nil)
+    }
+}
+
+// MARK: - Async Cross-Process Diagnostics Viewer
+
+struct DiagnosticsView: View {
+    @State private var rawLog = ""
+    @State private var loading = true
+    @State private var copied = false
+
+    private var lines: [String] {
+        rawLog.split(separator: "\n", omittingEmptySubsequences: true).reversed().prefix(400).map(String.init)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(SharedLog.memorySummary)
+                    .font(Ink.mono(11.5))
+                    .foregroundStyle(Ink.secondary)
+                Spacer()
+                Button(copied ? L("已复制", "Copied") : L("复制日志", "Copy")) {
+                    UIPasteboard.general.string = rawLog
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copied = false
+                    }
+                }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(copied ? Ink.forest : Ink.primary)
+
+                Button(L("清空", "Clear"), role: .destructive) {
+                    SharedLog.clear()
+                    rawLog = ""
+                }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Ink.vermilion)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Ink.surface)
+            Hairline()
+
+            if loading {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if lines.isEmpty {
+                Text(L("暂无诊断记录", "No diagnostics yet"))
+                    .font(.system(size: 14))
+                    .foregroundStyle(Ink.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(Ink.mono(11.5))
+                                .foregroundStyle(line.contains("[keyboard]") ? Ink.amber : Ink.primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+        }
+        .editorialPage(title: L("诊断日志", "Diagnostics"))
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { Task { await reload() } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+        }
+        .task { await reload() }
+    }
+
+    private func reload() async {
+        loading = true
+        rawLog = await SharedLog.readAllAsync()
+        loading = false
     }
 }

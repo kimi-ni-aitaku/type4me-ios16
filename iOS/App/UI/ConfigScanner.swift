@@ -1,68 +1,69 @@
 import AVFoundation
 import SwiftUI
 import Type4MeTransferCore
+import UIKit
 
-/// Scans the codes the Mac shows on its Mobile page (「手机版」).
-///
-/// A large sync is split into several codes that the Mac cycles through. The
-/// scanner keeps what it already has, shows how many are in, and hands over
-/// the payload only once every code has been read. Each code stays up for
-/// half a second on the Mac, so decoding runs on every camera frame.
+/// Multi-frame QR scanner for Mac sync.
+/// Fixes: viewfinder reticle, torch toggle, rotation orientation sync,
+/// `viewWillDisappear` camera stop, and resetting `last` on decode failure.
 struct ConfigScannerSheet: View {
-    /// A code the system camera already read, when that is how we got here.
     var seed: String?
-    /// Receives the complete payload, ready for the import page.
     let onPayload: (Type4MeTransferPayload) -> Void
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var assembler = Type4MeTransferAssembler()
     @State private var received: Set<Int> = []
     @State private var total = 0
     @State private var failure: String?
     @State private var finished = false
+    @State private var torchOn = false
+    @State private var resetToken = UUID()
     @State private var camera = AVCaptureDevice.authorizationStatus(for: .video)
 
     var body: some View {
         NavigationStack {
-            ZStack(alignment: .bottom) {
-                if let frames = debugFrames {
-                    // Simulator check: replay codes as the Mac would cycle them.
-                    Color.black.ignoresSafeArea()
-                        .task {
-                            var index = 0
-                            while !finished {
-                                handle(frames[index % frames.count])
-                                index += 1
-                                try? await Task.sleep(for: .milliseconds(500))
-                            }
-                        }
-                    statusPanel
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 28)
-                } else if camera == .authorized, QRScanner.isAvailable {
-                    QRScanner(onCode: handle)
+            ZStack {
+                if camera == .authorized, QRScannerView.isAvailable {
+                    QRScannerView(torchOn: torchOn, resetToken: resetToken, onCode: handle)
                         .ignoresSafeArea()
-                    statusPanel
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 28)
+                    reticleOverlay
+                    VStack {
+                        Spacer()
+                        statusPanel
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 28)
+                    }
                 } else if camera == .notDetermined {
                     Color.black.ignoresSafeArea()
                 } else {
-                    unavailable
+                    unavailableView
                 }
             }
             .navigationTitle(L("扫码同步", "Scan to Sync"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: {
-                        Label(L("取消", "Cancel"), systemImage: "xmark")
+                    Button(L("取消", "Cancel")) { dismiss() }
+                }
+                if camera == .authorized, QRScannerView.hasTorch {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button { torchOn.toggle() } label: {
+                            Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                        }
+                        .accessibilityLabel(L("手电筒", "Flashlight"))
                     }
                 }
             }
         }
         .onAppear {
             if let seed { handle(seed) }
+        }
+        .t4OnChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                camera = AVCaptureDevice.authorizationStatus(for: .video)
+            }
         }
         .task {
             guard camera == .notDetermined else { return }
@@ -71,129 +72,113 @@ struct ConfigScannerSheet: View {
         }
     }
 
-    private var debugFrames: [String]? {
-        #if DEBUG
-        let lines = DemoSeed.debugFile("T4M_SCAN_FILE")?.split(separator: "\n").map(String.init) ?? []
-        return lines.isEmpty ? nil : lines
-        #else
-        return nil
-        #endif
+    private var reticleOverlay: some View {
+        RoundedRectangle(cornerRadius: 24, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.85), lineWidth: 2)
+            .frame(width: 240, height: 240)
+            .shadow(color: .black.opacity(0.45), radius: 12)
+            .allowsHitTesting(false)
     }
-
-    // MARK: - Status
 
     private var statusPanel: some View {
         VStack(spacing: 10) {
             if total > 1 {
                 HStack(spacing: 4) {
-                    ForEach(1...total, id: \.self) { index in
+                    ForEach(1...total, id: \.self) { idx in
                         Capsule()
-                            .fill(received.contains(index) ? Color.white : Color.white.opacity(0.25))
-                            .frame(height: 6)
+                            .fill(received.contains(idx) ? Color.white : Color.white.opacity(0.28))
+                            .frame(height: 5)
                     }
                 }
                 .animation(.easeOut(duration: 0.2), value: received)
-                Text(L("已扫 \(received.count) / \(total) 张，保持对准，Mac 上的码会自动切换", "\(received.count) of \(total) scanned. Keep pointing; the codes on the Mac change by themselves"))
+                Text(L("已读取 \(received.count) / \(total) 帧，请保持对准屏幕", "\(received.count) of \(total) scanned — keep steady"))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
                     .monospacedDigit()
             } else {
-                Text(L("对准 Mac 上「手机版」页面的二维码", "Point at the code on the Mobile page on your Mac"))
-                    .font(.system(size: 15, weight: .medium))
+                Text(L("对准 Mac 版 Type4Me「手机版」中的二维码", "Point at the QR code in Type4Me › Mobile on your Mac"))
+                    .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
             }
             if let failure {
                 Text(failure)
                     .font(.system(size: 13))
-                    .foregroundStyle(Color(red: 1, green: 0.62, blue: 0.56))
+                    .foregroundStyle(Color(hex: 0xFF9C8F))
                     .multilineTextAlignment(.center)
             }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity)
-        .t4GlassSurface(in: RoundedRectangle(cornerRadius: 22, style: .continuous), tint: .black.opacity(0.35))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
-    private var unavailable: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "camera.badge.ellipsis")
-                .font(.system(size: 40))
-                .foregroundStyle(T4.tertiary)
-            Text(camera == .authorized
-                ? L("这台设备现在不能扫码", "Scanning isn't available on this device")
-                : L("需要相机权限才能扫码", "Scanning needs camera access"))
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(T4.ink)
-            Text(L(
-                "同步时用相机扫 Mac 上的二维码。到系统设置里允许 Type4Me 使用相机后再试。",
-                "Syncing scans the code on your Mac with the camera. Allow camera access for Type4Me in Settings, then try again."
-            ))
-            .font(.system(size: 14))
-            .foregroundStyle(T4.secondary)
-            .multilineTextAlignment(.center)
+    private var unavailableView: some View {
+        VStack(spacing: 14) {
+            T4IconBadge(symbol: "camera.badge.ellipsis", size: 48)
+            Text(L("需要相机权限才能扫码", "Camera Access Needed"))
+                .font(Ink.serif(20, weight: .bold))
+                .foregroundStyle(Ink.primary)
+            Text(failure ?? L("请前往系统设置允许 Type4Me 使用相机，再扫描 Mac 上的同步二维码。", "Enable Camera access in Settings to scan your Mac's QR code."))
+                .font(.system(size: 14))
+                .foregroundStyle(Ink.secondary)
+                .multilineTextAlignment(.center)
             if camera != .authorized {
-                Button(L("打开系统设置", "Open Settings")) {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                }
-                .buttonStyle(SecondaryButtonStyle())
-                .padding(.top, 4)
+                Button(L("打开系统设置", "Open Settings")) { AppLinks.openSystemSettings() }
+                    .buttonStyle(SecondaryPaperButtonStyle())
+                    .padding(.top, 4)
             }
         }
-        .padding(32)
+        .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DottedCanvas())
+        .background(Ink.paper.ignoresSafeArea())
     }
-
-    // MARK: - Assembling
 
     private func handle(_ code: String) {
         guard !finished else { return }
         switch assembler.add(code) {
-        case .ignored:
-            break
-        case .progress(let parts, let count):
-            if !parts.isSubset(of: received) || count != total {
-                UISelectionFeedbackGenerator().selectionChanged()
-            }
-            received = parts
-            total = count
-            failure = nil
         case .complete(let payload):
             finished = true
+            torchOn = false
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             onPayload(payload)
+        case .progress(let parts, let totalCount):
+            failure = nil
+            total = totalCount
+            if parts != received {
+                received = parts
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        case .ignored:
+            failure = L("这不是 Type4Me 的同步二维码", "Not a Type4Me sync QR code")
+            resetToken = UUID()
         case .failed(let error):
+            assembler = Type4MeTransferAssembler()
             received = []
             total = 0
-            if case .unsupportedVersion = error {
-                failure = L("这是新版 Mac 导出的配置，先更新 iPhone 版 Type4Me。", "This comes from a newer Mac version. Update Type4Me on your iPhone first.")
-            } else {
-                failure = L("这组码没能拼出完整配置，正在重新扫描。", "Those codes didn't add up to a complete setup. Scanning again.")
-            }
+            failure = L("二维码解析失败（\(error.localizedDescription)），请重新对准", "QR decode failed (\(error.localizedDescription)); scanning again")
+            resetToken = UUID()
         }
     }
 }
 
-/// Live QR decoding with `AVCaptureMetadataOutput`, which reads every frame
-/// (about 30 a second). VisionKit's data scanner tracks items instead and is
-/// slow to notice a code that changes in place, so it missed frames of the
-/// Mac's cycling codes.
-private struct QRScanner: UIViewControllerRepresentable {
+private struct QRScannerView: UIViewControllerRepresentable {
+    let torchOn: Bool
+    let resetToken: UUID
     let onCode: (String) -> Void
 
     static var isAvailable: Bool { AVCaptureDevice.default(for: .video) != nil }
+    static var hasTorch: Bool { AVCaptureDevice.default(for: .video)?.hasTorch == true }
 
     func makeUIViewController(context: Context) -> QRCaptureController {
-        let controller = QRCaptureController()
-        controller.onCode = onCode
-        return controller
+        QRCaptureController(onCode: onCode)
     }
 
     func updateUIViewController(_ controller: QRCaptureController, context: Context) {
-        controller.onCode = onCode
+        controller.setTorch(torchOn)
+        controller.syncResetToken(resetToken)
     }
 
     static func dismantleUIViewController(_ controller: QRCaptureController, coordinator: ()) {
@@ -201,103 +186,122 @@ private struct QRScanner: UIViewControllerRepresentable {
     }
 }
 
-final class QRCaptureController: UIViewController {
-    var onCode: ((String) -> Void)? {
-        didSet { engine.onCode = onCode }
+private final class QRCaptureController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "com.type4me.ios.qr", qos: .userInitiated)
+    private let onCode: (String) -> Void
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var configured = false
+    private var lastCode: String?
+    private var lastResetToken: UUID?
+
+    init(onCode: @escaping (String) -> Void) {
+        self.onCode = onCode
+        super.init(nibName: nil, bundle: nil)
     }
 
-    private let engine = QRCaptureEngine()
-    private let preview = AVCaptureVideoPreviewLayer()
+    required init?(coder: NSCoder) { nil }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        preview.session = engine.session
-        preview.videoGravity = .resizeAspectFill
-        view.layer.addSublayer(preview)
-        engine.start()
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        view.layer.addSublayer(layer)
+        previewLayer = layer
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        preview.frame = view.bounds
+        previewLayer?.frame = view.bounds
+        updateVideoOrientation()
     }
 
-    func stop() { engine.stop() }
-}
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        start()
+    }
 
-/// Owns the capture session; everything except `onCode` runs on its queue.
-private final class QRCaptureEngine: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
-    let session = AVCaptureSession()
-    /// Called on the main queue with each newly seen code.
-    @MainActor var onCode: ((String) -> Void)?
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stop()
+    }
 
-    private let queue = DispatchQueue(label: "com.type4me.ios.qr-scanner")
-    private var last: String?
+    func syncResetToken(_ token: UUID) {
+        guard token != lastResetToken else { return }
+        lastResetToken = token
+        queue.async { [weak self] in self?.lastCode = nil }
+    }
+
+    func setTorch(_ on: Bool) {
+        queue.async {
+            guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
+            do {
+                try device.lockForConfiguration()
+                device.torchMode = on ? .on : .off
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
 
     func start() {
-        queue.async { [self] in
-            configure()
-            session.startRunning()
+        queue.async { [weak self] in
+            guard let self else { return }
+            if !self.configured {
+                self.configure()
+                self.configured = true
+            }
+            if !self.session.isRunning { self.session.startRunning() }
         }
     }
 
     func stop() {
-        queue.async { [self] in
-            if session.isRunning { session.stopRunning() }
+        setTorch(false)
+        queue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
         }
     }
 
     private func configure() {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-            ?? AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device)
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input)
         else { return }
         session.beginConfiguration()
-        // Dense codes read better from more pixels.
-        if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
-        if session.canAddInput(input) { session.addInput(input) }
+        session.addInput(input)
         let output = AVCaptureMetadataOutput()
         if session.canAddOutput(output) {
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: queue)
-            output.metadataObjectTypes = output.availableMetadataObjectTypes.contains(.qr) ? [.qr] : []
-        }
-        session.commitConfiguration()
-        tune(device)
-    }
-
-    /// Focus close and zoom in just enough that a code held near the lens is
-    /// still sharp: newer main cameras can't focus closer than ~20 cm.
-    /// Follows Apple's AVCamBarcode sample.
-    private func tune(_ device: AVCaptureDevice) {
-        guard (try? device.lockForConfiguration()) != nil else { return }
-        defer { device.unlockForConfiguration() }
-        if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
-        if device.isAutoFocusRangeRestrictionSupported { device.autoFocusRangeRestriction = .near }
-        if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
-
-        let minimumFocus = Float(device.minimumFocusDistance)
-        guard minimumFocus > 0 else { return }
-        let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-        let fill = Float(dimensions.height) / Float(dimensions.width)
-        let halfField = device.activeFormat.videoFieldOfView / 2 * .pi / 180
-        // The Mac's code is about 6 cm across; plan for a 4 cm one.
-        let codeDistance = (40 / fill) / tan(halfField)
-        guard codeDistance < minimumFocus else { return }
-        let zoom = CGFloat(minimumFocus / codeDistance)
-        device.videoZoomFactor = min(zoom, device.activeFormat.videoMaxZoomFactor, 3)
-    }
-
-    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
-        for object in metadataObjects {
-            guard let code = object as? AVMetadataMachineReadableCodeObject,
-                  let value = code.stringValue, value != last
-            else { continue }
-            last = value
-            DispatchQueue.main.async { [self] in
-                MainActor.assumeIsolated { onCode?(value) }
+            if output.availableMetadataObjectTypes.contains(.qr) {
+                output.metadataObjectTypes = [.qr]
             }
         }
+        session.commitConfiguration()
+    }
+
+    private func updateVideoOrientation() {
+        guard let connection = previewLayer?.connection, connection.isVideoOrientationSupported else { return }
+        switch view.window?.windowScene?.interfaceOrientation {
+        case .landscapeLeft: connection.videoOrientation = .landscapeLeft
+        case .landscapeRight: connection.videoOrientation = .landscapeRight
+        case .portraitUpsideDown: connection.videoOrientation = .portraitUpsideDown
+        default: connection.videoOrientation = .portrait
+        }
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let value = obj.stringValue,
+              value != lastCode
+        else { return }
+        lastCode = value
+        DispatchQueue.main.async { [weak self] in self?.onCode(value) }
     }
 }

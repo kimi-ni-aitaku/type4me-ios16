@@ -1,10 +1,13 @@
 import SwiftUI
 import Type4MeTransferCore
 
-/// Settings › Speech Service: every cloud speech service the Mac offers,
-/// with the same fields, rendered from the Mac's provider configs. A service
-/// synced from the Mac (or saved here before) comes back with its values when
-/// it is picked again.
+enum ConnectionTest {
+    enum State: Equatable {
+        case idle, running, passed(ms: Int), failed(String)
+    }
+}
+
+/// Settings › Speech Service (zero Keychain reads per keystroke; cancellable test task).
 struct ASRSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var session: VoiceSession
@@ -12,25 +15,30 @@ struct ASRSettingsView: View {
 
     @State private var provider: ASRProvider
     @State private var values: [String: String]
-    /// Picker fields switched to free typing ("Custom…").
     @State private var customInput: Set<String> = []
-    @State private var test = ConnectionTest.State.idle
+    @State private var test: ConnectionTest.State = .idle
+    @State private var testTask: Task<Void, Never>?
     @State private var saveError: String?
     @State private var confirmRemove = false
 
-    /// Synced from the Mac and kept as is; not something to type on a phone.
+    // Snapshotted once from cached ConfigStore to avoid Keychain work inside body.
+    private let initialEndpoint: Type4MeTransferPayload.Endpoint?
+    private let configuredProviders: Set<String>
     private static let hiddenKeys: Set<String> = ["boostingTableID"]
     private static let customTag = "_custom"
 
     init() {
         let saved = ConfigStore.asr
-        let provider = saved.flatMap { ASRProvider(rawValue: $0.provider) }.flatMap { PhoneASR.entry(for: $0) != nil ? $0 : nil } ?? .volcano
-        _provider = State(initialValue: provider)
-        _values = State(initialValue: Self.values(for: provider))
+        initialEndpoint = saved
+        configuredProviders = Set(ConfigStore.profiles(.asr).map(\.provider) + [saved?.provider].compactMap { $0 })
+        let initialProvider = saved
+            .flatMap { ASRProvider(rawValue: $0.provider) }
+            .flatMap { PhoneASR.entry(for: $0) != nil ? $0 : nil } ?? .volcano
+        _provider = State(initialValue: initialProvider)
+        _values = State(initialValue: Self.defaultValues(for: initialProvider))
     }
 
-    /// Saved values for a provider, falling back to its defaults.
-    private static func values(for provider: ASRProvider) -> [String: String] {
+    private static func defaultValues(for provider: ASRProvider) -> [String: String] {
         if let saved = ConfigStore.profile(for: provider.rawValue, kind: .asr) { return saved.fields }
         var result: [String: String] = [:]
         for field in PhoneASR.entry(for: provider)?.configType.credentialFields ?? [] where !field.defaultValue.isEmpty {
@@ -42,7 +50,6 @@ struct ASRSettingsView: View {
     private var entry: PhoneASR.Entry? { PhoneASR.entry(for: provider) }
     private var allFields: [CredentialField] { entry?.configType.credentialFields ?? [] }
 
-    /// Values with defaults filled in for anything not set yet.
     private var effectiveValues: [String: String] {
         var result = values
         for field in allFields where result[field.key] == nil && !field.defaultValue.isEmpty {
@@ -55,15 +62,13 @@ struct ASRSettingsView: View {
         allFields.first { $0.key == ASRRecognitionMode.credentialKey }
     }
 
-    /// Same rules as the Mac detail view: fields scoped to the chosen
-    /// recognition mode, and Volcano's keys for the chosen authentication.
     private var shownFields: [CredentialField] {
         guard let configType = entry?.configType else { return [] }
-        let effective = effectiveValues
-        var fields = configType.displayedCredentialFields(for: effective)
+        let eff = effectiveValues
+        var fields = configType.displayedCredentialFields(for: eff)
             .filter { $0.key != ASRRecognitionMode.credentialKey && !Self.hiddenKeys.contains($0.key) }
         if provider == .volcano {
-            let legacy = VolcanoASRConfig.inferredAuthMode(in: effective) == VolcanoASRConfig.authModeLegacy
+            let legacy = VolcanoASRConfig.inferredAuthMode(in: eff) == VolcanoASRConfig.authModeLegacy
             fields = fields.filter { field in
                 switch field.key {
                 case "apiKey": return !legacy
@@ -76,40 +81,31 @@ struct ASRSettingsView: View {
     }
 
     private var endpoint: Type4MeTransferPayload.Endpoint {
-        let fields = effectiveValues
+        let cleaned = effectiveValues
             .mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.value.isEmpty }
-        return .init(provider: provider.rawValue, fields: fields)
+        return .init(provider: provider.rawValue, fields: cleaned)
     }
 
     private var isComplete: Bool {
         let fields = endpoint.fields
-        let required = shownFields.filter { !isOptional($0) }
+        let required = shownFields.filter { field in
+            if provider == .volcano, ["apiKey", "appKey", "accessKey"].contains(field.key) { return true }
+            return !field.isOptional
+        }
         return PhoneASR.config(for: endpoint) != nil
             && required.allSatisfy { !(fields[$0.key] ?? "").isEmpty }
     }
 
-    /// Volcano marks its keys optional because which ones are needed depends
-    /// on the authentication; the ones shown for it are required.
-    private func isOptional(_ field: CredentialField) -> Bool {
-        if provider == .volcano, ["apiKey", "appKey", "accessKey"].contains(field.key) { return false }
-        return field.isOptional
-    }
-
-    private var isUnchanged: Bool { ConfigStore.asr == endpoint }
-    /// Providers saved on this iPhone, listed first in the picker.
-    private var configuredProviders: Set<String> {
-        Set(ConfigStore.profiles(.asr).map(\.provider) + [ConfigStore.asr?.provider].compactMap { $0 })
-    }
+    private var isUnchanged: Bool { initialEndpoint == endpoint }
 
     var body: some View {
         Form {
             Section {
                 Picker(L("服务商", "Provider"), selection: $provider) {
-                    let configured = configuredProviders
                     ProviderPickerItems(
-                        configured: PhoneASR.providers.filter { configured.contains($0.rawValue) },
-                        others: PhoneASR.providers.filter { !configured.contains($0.rawValue) }
+                        configured: PhoneASR.providers.filter { configuredProviders.contains($0.rawValue) },
+                        others: PhoneASR.providers.filter { !configuredProviders.contains($0.rawValue) }
                     ) { Text($0.displayName).tag($0) }
                 }
                 if let modeField {
@@ -119,161 +115,142 @@ struct ASRSettingsView: View {
                     .pickerStyle(.segmented)
                 }
             } header: {
-                Text(L("服务", "Service"))
-            } footer: {
-                Text(serviceFooter)
+                Text(L("识别引擎", "Speech Engine"))
             }
 
             if !shownFields.isEmpty {
-                Section {
-                    ForEach(shownFields) { field in
-                        fieldRow(field)
-                    }
-                } header: {
-                    Text(L("设置", "Settings"))
+                Section(L("凭据与参数", "Credentials")) {
+                    ForEach(shownFields) { field in fieldRow(field) }
                 }
             }
 
             Section {
-                ConnectionTestCard(state: test, isEnabled: isComplete) {
-                    Task { await runTest() }
-                }
+                ConnectionTestCard(state: test, isEnabled: isComplete) { runTest() }
             }
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
 
-            if ConfigStore.asr != nil {
+            if initialEndpoint?.provider == provider.rawValue {
                 Section {
-                    Button(L("删除识别服务", "Remove Speech Service"), role: .destructive) { confirmRemove = true }
+                    Button(L("删除当前识别服务", "Remove Speech Service"), role: .destructive) { confirmRemove = true }
                 }
             }
         }
-        .scrollContentBackground(.hidden)
-        .background(DottedCanvas())
-        .navigationTitle(L("识别服务", "Speech Service"))
-        .navigationBarTitleDisplayMode(.inline)
+        .editorialPage(title: L("语音识别服务", "Speech Service"))
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button(L("保存", "Save")) { save() }
                     .disabled(!isComplete || isUnchanged)
             }
         }
-        .t4OnChange(of: provider) { _, new in
-            values = Self.values(for: new)
+        .t4OnChange(of: provider) { _, next in
+            testTask?.cancel()
+            test = .idle
             customInput = []
+            values = Self.defaultValues(for: next)
         }
-        .t4OnChange(of: endpoint) { _, _ in test = .idle }
+        .t4OnChange(of: values) { _, _ in
+            if test != .idle {
+                testTask?.cancel()
+                test = .idle
+            }
+        }
+        .onDisappear { testTask?.cancel() }
         .alert(L("保存失败", "Couldn't Save"), isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
-            Button(L("好", "OK")) {}
+            Button(L("好", "OK"), role: .cancel) {}
         } message: {
             Text(saveError ?? "")
         }
-        .alert(L("删除识别服务？", "Remove the speech service?"), isPresented: $confirmRemove) {
-            Button(L("取消", "Cancel"), role: .cancel) {}
+        .alert(L("删除当前识别服务？", "Remove speech service?"), isPresented: $confirmRemove) {
             Button(L("删除", "Remove"), role: .destructive) {
-                session.endSession(reason: L("删除识别服务", "speech service removed"))
+                session.endSession(reason: L("已移除识别服务", "speech service removed"))
                 ConfigStore.remove(.asr)
                 model.configVersion += 1
                 dismiss()
             }
-        } message: {
-            Text(L("密钥会从这台 iPhone 上删除，删除后无法录音。", "The keys will be removed from this iPhone and dictation will stop working."))
+            Button(L("取消", "Cancel"), role: .cancel) {}
         }
-    }
-
-    private var serviceFooter: String {
-        guard let entry else { return "" }
-        let variant = entry.batch != nil && ASRRecognitionMode(credentials: effectiveValues) == .batch ? entry.batch! : entry.main
-        var text = variant.isStreaming
-            ? L("边说边出字。", "Text appears while you speak.")
-            : L("松手后上传整段录音再识别。", "The whole recording is uploaded when you let go.")
-        if provider == .volcano, !(values["boostingTableID"] ?? "").isEmpty {
-            text += L("热词表已从 Mac 同步，会一起使用。", " The hotword table synced from your Mac is used too.")
-        }
-        return text
-    }
-
-    // MARK: - Fields
-
-    private func binding(for field: CredentialField) -> Binding<String> {
-        Binding(
-            get: { effectiveValues[field.key] ?? "" },
-            set: { values[field.key] = $0 }
-        )
     }
 
     @ViewBuilder
     private func fieldRow(_ field: CredentialField) -> some View {
-        let title = isOptional(field) ? L("\(field.label)（可选）", "\(field.label) (optional)") : field.label
-        VStack(alignment: .leading, spacing: 4) {
-            if !field.options.isEmpty && field.isSegmented {
-                Text(title).font(.system(size: 13)).foregroundStyle(T4.secondary)
-                Picker(title, selection: binding(for: field)) {
-                    ForEach(field.options, id: \.value) { Text($0.label).tag($0.value) }
+        let bind = binding(for: field)
+        if !field.options.isEmpty && !customInput.contains(field.key) {
+            let optionValues = Set(field.options.map(\.value))
+            let isCustomVal = !bind.wrappedValue.isEmpty && !optionValues.contains(bind.wrappedValue)
+            if isCustomVal {
+                HStack {
+                    Text(field.label).foregroundStyle(Ink.primary)
+                    Spacer()
+                    TextField(field.placeholder, text: bind)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 }
-                .pickerStyle(.segmented)
-            } else if !field.options.isEmpty {
-                optionRow(field, title: title)
-            } else if field.isMultiline {
-                Text(title).font(.system(size: 13)).foregroundStyle(T4.secondary)
-                TextField(field.placeholder, text: binding(for: field), axis: .vertical)
-                    .lineLimit(2...6)
-                    .font(.system(size: 14, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
             } else {
-                Text(title).font(.system(size: 13)).foregroundStyle(T4.secondary)
-                CredentialInput(title: field.placeholder.isEmpty ? field.label : field.placeholder, text: binding(for: field), secret: field.isSecure)
-            }
-            if let hint = field.hint {
-                Text(hint)
-                    .font(.system(size: 12))
-                    .foregroundStyle(T4.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func optionRow(_ field: CredentialField, title: String) -> some View {
-        let current = effectiveValues[field.key] ?? ""
-        let isCustom = field.allowCustomInput
-            && (customInput.contains(field.key) || (!current.isEmpty && !field.options.contains { $0.value == current }))
-        Picker(title, selection: Binding(
-            get: { isCustom ? Self.customTag : current },
-            set: { value in
-                if value == Self.customTag {
-                    customInput.insert(field.key)
-                } else {
-                    customInput.remove(field.key)
-                    values[field.key] = value
+                Picker(field.label, selection: Binding(
+                    get: { bind.wrappedValue },
+                    set: { next in
+                        if next == Self.customTag {
+                            customInput.insert(field.key)
+                            bind.wrappedValue = ""
+                        } else {
+                            bind.wrappedValue = next
+                        }
+                    }
+                )) {
+                    ForEach(field.options, id: \.value) { Text($0.label).tag($0.value) }
+                    if field.allowCustomInput {
+                        Text(L("自定义…", "Custom…")).tag(Self.customTag)
+                    }
                 }
             }
-        )) {
-            ForEach(field.options, id: \.value) { Text($0.label).tag($0.value) }
-            if field.allowCustomInput {
-                Text(L("自定义…", "Custom…")).tag(Self.customTag)
+        } else if field.isSecure {
+            SecretFieldRow(label: field.label, placeholder: field.placeholder, text: bind)
+        } else if field.isMultiline {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(field.label).font(.caption).foregroundStyle(Ink.secondary)
+                TextEditor(text: bind)
+                    .font(.system(size: 14, design: .monospaced))
+                    .frame(minHeight: 84)
             }
-        }
-        if isCustom {
-            TextField(field.placeholder.isEmpty ? field.label : field.placeholder, text: binding(for: field))
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .font(.system(size: 15, design: .monospaced))
+            .padding(.vertical, 2)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(field.label).font(.caption).foregroundStyle(Ink.secondary)
+                TextField(field.placeholder, text: bind)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            .padding(.vertical, 2)
         }
     }
 
-    private func runTest() async {
-        test = .testing
-        test = await PhoneASR.test(endpoint)
+    private func binding(for field: CredentialField) -> Binding<String> {
+        Binding(
+            get: { values[field.key] ?? field.defaultValue },
+            set: { values[field.key] = $0 }
+        )
+    }
+
+    private func runTest() {
+        testTask?.cancel()
+        let current = endpoint
+        test = .running
+        testTask = Task {
+            let result = await PhoneASR.test(current)
+            guard !Task.isCancelled else { return }
+            test = result
+        }
     }
 
     private func save() {
         do {
             try ConfigStore.save(endpoint, as: .asr)
             model.configVersion += 1
-            model.log.add(L("已手动保存识别服务：\(provider.displayName)", "Speech service saved by hand: \(provider.displayName)"))
-            model.didBecomeActive()
+            if model.onboardingCompleted, model.micGranted, !session.isActive, AIConsent.isGranted {
+                session.startSession(trigger: L("保存识别服务", "saved speech service"))
+            }
             dismiss()
         } catch {
             saveError = error.localizedDescription
@@ -281,7 +258,7 @@ struct ASRSettingsView: View {
     }
 }
 
-/// Settings › Text Model: every cloud text provider the Mac can export.
+/// Settings › Text Model (clean provider switching, strict URL validation, cancellable test).
 struct LLMSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -290,171 +267,192 @@ struct LLMSettingsView: View {
     @State private var apiKey: String
     @State private var modelName: String
     @State private var baseURL: String
-    @State private var test = ConnectionTest.State.idle
+    @State private var useCustomModel = false
+    @State private var test: ConnectionTest.State = .idle
+    @State private var testTask: Task<Void, Never>?
     @State private var saveError: String?
     @State private var confirmRemove = false
 
+    private let initialEndpoint: Type4MeTransferPayload.Endpoint?
+    private let configuredProviders: Set<String>
+    private static let customTag = "_custom"
+
     init() {
         let saved = ConfigStore.llm
-        let id = saved.map(\.provider).flatMap { id in LLMProviderPreset.all.contains { $0.id == id } ? id : nil } ?? "deepseek"
-        let preset = LLMProviderPreset.preset(for: id)
-        _providerID = State(initialValue: id)
-        _apiKey = State(initialValue: saved?.fields["apiKey"] ?? "")
-        _modelName = State(initialValue: saved?.fields["model"] ?? preset.models.first ?? "")
-        _baseURL = State(initialValue: saved?.fields["baseURL"] ?? preset.baseURL)
+        initialEndpoint = saved
+        configuredProviders = Set(ConfigStore.profiles(.llm).map(\.provider) + [saved?.provider].compactMap { $0 })
+        let preset = LLMProviderPreset.preset(for: saved?.provider ?? LLMProvider.doubao.rawValue)
+        let profile = ConfigStore.profile(for: preset.id, kind: .llm) ?? saved
+        _providerID = State(initialValue: preset.id)
+        _apiKey = State(initialValue: profile?.fields["apiKey"] ?? "")
+        let initialModel = profile?.fields["model"] ?? preset.models.first ?? ""
+        _modelName = State(initialValue: initialModel)
+        _baseURL = State(initialValue: profile?.fields["baseURL"] ?? preset.baseURL)
+        _useCustomModel = State(initialValue: !preset.models.isEmpty && !preset.models.contains(initialModel))
     }
 
     private var preset: LLMProviderPreset { LLMProviderPreset.preset(for: providerID) }
-    /// Providers saved on this iPhone, listed first in the picker.
-    private var configuredProviders: Set<String> {
-        Set(ConfigStore.llmProfiles.map(\.provider) + [ConfigStore.llm?.provider].compactMap { $0 })
+
+    private var effectiveBaseURL: String {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? preset.baseURL : trimmed
     }
-
-    private var trimmedBaseURL: String { baseURL.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    /// An empty field falls back to the provider's default, so clearing an
-    /// address synced from the Mac (a proxy, say) restores the default.
-    private var effectiveBaseURL: String { trimmedBaseURL.isEmpty ? preset.baseURL : trimmedBaseURL }
 
     private var endpoint: Type4MeTransferPayload.Endpoint {
         preset.endpoint(apiKey: apiKey, model: modelName, baseURL: effectiveBaseURL)
     }
 
-    private var config: LLMEndpointConfig? {
-        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              URL(string: effectiveBaseURL)?.scheme != nil
-        else { return nil }
-        return LLMEndpointConfig(endpoint: endpoint)
+    private var hasValidURL: Bool {
+        guard let url = URL(string: effectiveBaseURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty
+        else { return false }
+        return true
     }
 
-    /// Hints are derived, so compare only what the user can edit.
-    private var isUnchanged: Bool {
-        guard let saved = ConfigStore.llm else { return false }
-        return saved.provider == endpoint.provider
-            && ["apiKey", "model", "baseURL"].allSatisfy { saved.fields[$0] == endpoint.fields[$0] }
+    private var isComplete: Bool {
+        hasValidURL
+            && !modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || preset.isCustom)
     }
+
+    private var isUnchanged: Bool { initialEndpoint == endpoint }
 
     var body: some View {
         Form {
-            Section {
+            Section(L("处理模型", "Text Model")) {
                 Picker(L("服务商", "Provider"), selection: $providerID) {
-                    let configured = configuredProviders
                     ProviderPickerItems(
-                        configured: LLMProviderPreset.all.filter { configured.contains($0.id) },
-                        others: LLMProviderPreset.all.filter { !configured.contains($0.id) }
+                        configured: LLMProviderPreset.all.filter { configuredProviders.contains($0.id) },
+                        others: LLMProviderPreset.all.filter { !configuredProviders.contains($0.id) }
                     ) { Text($0.name).tag($0.id) }
                 }
-                CredentialInput(title: "API Key", text: $apiKey, secret: true)
-                HStack {
-                    TextField(L("模型", "Model"), text: $modelName)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    if !preset.models.isEmpty {
-                        Menu {
-                            ForEach(preset.models, id: \.self) { name in
-                                Button(name) { modelName = name }
+
+                if !preset.models.isEmpty && !useCustomModel {
+                    Picker(L("模型", "Model"), selection: Binding(
+                        get: { modelName },
+                        set: { next in
+                            if next == Self.customTag {
+                                useCustomModel = true
+                                modelName = ""
+                            } else {
+                                modelName = next
                             }
-                        } label: {
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(T4.secondary)
-                                .frame(width: 32, height: 32)
                         }
-                        .accessibilityLabel(L("选择模型", "Choose a model"))
+                    )) {
+                        ForEach(preset.models, id: \.self) { Text($0).tag($0) }
+                        Text(L("自定义模型…", "Custom Model…")).tag(Self.customTag)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(L("模型名称 / 接入点 ID", "Model / Endpoint ID"))
+                                .font(.caption).foregroundStyle(Ink.secondary)
+                            Spacer()
+                            if !preset.models.isEmpty {
+                                Button(L("选择预设", "Presets")) {
+                                    useCustomModel = false
+                                    modelName = preset.models.first ?? ""
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                        }
+                        TextField("doubao-seed / gemini-2.5-flash", text: $modelName)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                     }
                 }
-            } header: {
-                Text(L("服务", "Service"))
+            }
+
+            Section(L("凭据与地址", "Credentials & Endpoint")) {
+                SecretFieldRow(label: "API Key", placeholder: "sk-...", text: $apiKey)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Base URL").font(.caption).foregroundStyle(Ink.secondary)
+                    TextField(preset.baseURL.isEmpty ? "https://api.example.com/v1" : preset.baseURL, text: $baseURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
             }
 
             Section {
-                TextField(L("接口地址", "Base URL"), text: $baseURL, prompt: Text(preset.isCustom ? "https://…/v1" : preset.baseURL))
-                    .keyboardType(.URL)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .font(.system(size: 15, design: .monospaced))
-                if !preset.isCustom, !trimmedBaseURL.isEmpty, trimmedBaseURL != preset.baseURL {
-                    Button(L("恢复默认地址", "Restore Default URL")) { baseURL = preset.baseURL }
-                }
-            } header: {
-                Text(L("接口地址", "Base URL"))
-            } footer: {
-                Text(preset.isCustom
-                    ? L("填写 OpenAI 兼容接口的地址，会请求它的 /chat/completions。", "Enter an OpenAI-compatible base URL. Type4Me calls its /chat/completions.")
-                    : preset.usesMessagesAPI
-                        ? L("一般不用改，和 Mac 版默认一致，留空则使用默认地址。会请求它的 /messages。", "Usually no need to change this. It matches the Mac default; leave it empty to use the default. Type4Me calls its /messages.")
-                        : L("一般不用改，和 Mac 版默认一致，留空则使用默认地址。", "Usually no need to change this. It matches the Mac default; leave it empty to use the default."))
-            }
-
-            Section {
-                ConnectionTestCard(state: test, isEnabled: config != nil) {
-                    Task { await runTest() }
-                }
+                ConnectionTestCard(state: test, isEnabled: isComplete) { runTest() }
             }
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
 
-            if ConfigStore.llm != nil {
+            if initialEndpoint?.provider == providerID {
                 Section {
-                    Button(L("删除处理模型", "Remove Text Model"), role: .destructive) { confirmRemove = true }
+                    Button(L("删除当前处理模型", "Remove Text Model"), role: .destructive) { confirmRemove = true }
                 }
             }
         }
-        .scrollContentBackground(.hidden)
-        .background(DottedCanvas())
-        .navigationTitle(L("处理模型", "Text Model"))
-        .navigationBarTitleDisplayMode(.inline)
+        .editorialPage(title: L("文本润色模型", "Text Model"))
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button(L("保存", "Save")) { save() }
-                    .disabled(config == nil || isUnchanged)
+                    .disabled(!isComplete || isUnchanged)
             }
         }
-        .t4OnChange(of: providerID) { old, new in
-            let oldPreset = LLMProviderPreset.preset(for: old)
-            let newPreset = LLMProviderPreset.preset(for: new)
-            // A provider synced from the Mac (or saved here before) comes back
-            // with its own key and model.
-            if let saved = ConfigStore.profile(for: new) {
+        .t4OnChange(of: providerID) { _, nextID in
+            testTask?.cancel()
+            test = .idle
+            let nextPreset = LLMProviderPreset.preset(for: nextID)
+            if let saved = ConfigStore.profile(for: nextID, kind: .llm) {
                 apiKey = saved.fields["apiKey"] ?? ""
-                modelName = saved.fields["model"] ?? newPreset.models.first ?? ""
-                baseURL = saved.fields["baseURL"] ?? newPreset.baseURL
-                return
+                modelName = saved.fields["model"] ?? nextPreset.models.first ?? ""
+                baseURL = saved.fields["baseURL"] ?? nextPreset.baseURL
+            } else {
+                apiKey = ""
+                modelName = nextPreset.models.first ?? ""
+                baseURL = nextPreset.baseURL
             }
-            if ConfigStore.profile(for: old) != nil { apiKey = "" }
-            // Switch the defaults along with the provider, but keep anything typed by hand.
-            if baseURL.isEmpty || baseURL == oldPreset.baseURL { baseURL = newPreset.baseURL }
-            if modelName.isEmpty || oldPreset.models.contains(modelName) { modelName = newPreset.models.first ?? "" }
+            useCustomModel = !nextPreset.models.isEmpty && !nextPreset.models.contains(modelName)
         }
-        .t4OnChange(of: endpoint) { _, _ in test = .idle }
+        .t4OnChange(of: apiKey + modelName + baseURL) { _, _ in
+            if test != .idle {
+                testTask?.cancel()
+                test = .idle
+            }
+        }
+        .onDisappear { testTask?.cancel() }
         .alert(L("保存失败", "Couldn't Save"), isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
-            Button(L("好", "OK")) {}
+            Button(L("好", "OK"), role: .cancel) {}
         } message: {
             Text(saveError ?? "")
         }
-        .alert(L("删除处理模型？", "Remove the text model?"), isPresented: $confirmRemove) {
-            Button(L("取消", "Cancel"), role: .cancel) {}
+        .alert(L("删除当前处理模型？", "Remove text model?"), isPresented: $confirmRemove) {
             Button(L("删除", "Remove"), role: .destructive) {
                 ConfigStore.remove(.llm)
                 model.configVersion += 1
                 dismiss()
             }
-        } message: {
-            Text(L("密钥会从这台 iPhone 上删除，需要处理模型的模式会改用原文。", "The key will be removed from this iPhone. Modes that need a text model will use your original words."))
+            Button(L("取消", "Cancel"), role: .cancel) {}
         }
     }
 
-    private func runTest() async {
-        guard let config else { return }
-        test = .testing
-        test = await ConnectionTest.llm(config)
+    private func runTest() {
+        testTask?.cancel()
+        guard let cfg = LLMEndpointConfig(endpoint: endpoint) else { return }
+        test = .running
+        testTask = Task {
+            let started = Date()
+            do {
+                _ = try await ChatClient(config: cfg).complete(system: nil, user: "Hi", timeout: 15)
+                guard !Task.isCancelled else { return }
+                test = .passed(ms: Int(Date().timeIntervalSince(started) * 1000))
+            } catch {
+                guard !Task.isCancelled else { return }
+                test = .failed(error.localizedDescription)
+            }
+        }
     }
 
     private func save() {
         do {
             try ConfigStore.save(endpoint, as: .llm)
             model.configVersion += 1
-            model.log.add(L("已手动保存处理模型：\(preset.name)", "Text model saved by hand: \(preset.name)"))
             dismiss()
         } catch {
             saveError = error.localizedDescription
@@ -462,154 +460,96 @@ struct LLMSettingsView: View {
     }
 }
 
-/// A labelled credential row. Secrets stay masked until the eye is tapped.
-struct CredentialInput: View {
-    let title: String
-    @Binding var text: String
-    let secret: Bool
-    @State private var revealed = false
+// MARK: - Shared Form Primitives
+
+private struct ProviderPickerItems<Item: Identifiable, Label: View>: View {
+    let configured: [Item]
+    let others: [Item]
+    @ViewBuilder var label: (Item) -> Label
 
     var body: some View {
-        HStack(spacing: 8) {
-            Group {
-                if secret && !revealed {
-                    SecureField(title, text: $text)
-                } else {
-                    TextField(title, text: $text)
-                }
+        if !configured.isEmpty {
+            Section(L("已配置", "Configured")) {
+                ForEach(configured) { label($0) }
             }
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            .textContentType(.none)
-            if secret {
-                Button {
-                    revealed.toggle()
-                } label: {
-                    Image(systemName: revealed ? "eye.slash" : "eye")
-                        .font(.system(size: 14))
-                        .foregroundStyle(T4.secondary)
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(revealed ? L("隐藏", "Hide") : L("显示", "Show"))
+            Section(L("更多服务商", "More Providers")) {
+                ForEach(others) { label($0) }
             }
+        } else {
+            ForEach(others) { label($0) }
         }
     }
 }
 
-/// Test button and result in one card, below the form, so the outcome reads
-/// as feedback on what was just entered rather than another setting.
-struct ConnectionTestCard: View {
+private struct SecretFieldRow: View {
+    let label: String
+    let placeholder: String
+    @Binding var text: String
+    @State private var revealed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(Ink.secondary)
+            HStack(spacing: 8) {
+                Group {
+                    if revealed {
+                        TextField(placeholder, text: $text)
+                    } else {
+                        SecureField(placeholder, text: $text)
+                    }
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Button { revealed.toggle() } label: {
+                    Image(systemName: revealed ? "eye.slash" : "eye")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Ink.secondary)
+                        .frame(width: 44, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(revealed ? L("隐藏密钥", "Hide key") : L("显示密钥", "Show key"))
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct ConnectionTestCard: View {
     let state: ConnectionTest.State
     let isEnabled: Bool
     let action: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                icon
-                    .font(.system(size: 18, weight: .semibold))
-                    .frame(width: 36, height: 36)
-                    .t4GlassSurface(in: Circle())
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(T4.ink)
-                    Text(detail)
-                        .font(.system(size: 13))
-                        .foregroundStyle(detailColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                }
-                Spacer(minLength: 0)
-            }
+        VStack(spacing: 10) {
             Button(action: action) {
-                Text(state == .testing ? L("正在测试…", "Testing…") : L("测试连接", "Test Connection"))
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                HStack(spacing: 8) {
+                    if state == .running {
+                        ProgressView().tint(Ink.paper)
+                    }
+                    Text(state == .running ? L("正在测试连接…", "Testing Connection…") : L("测试连接", "Test Connection"))
+                }
             }
-            .t4GlassButtonStyle(prominent: true)
-            .tint(T4.ink)
-            .foregroundStyle(T4.background)
-            .disabled(!isEnabled || state == .testing)
-        }
-        .padding(16)
-        .t4GlassSurface(in: RoundedRectangle(cornerRadius: T4.cornerCard, style: .continuous))
-        .animation(.easeInOut(duration: 0.2), value: state)
-    }
+            .buttonStyle(PrimaryInkButtonStyle(
+                accent: isEnabled ? Ink.primary : Ink.surfaceMuted,
+                foreground: isEnabled ? Ink.paper : Ink.tertiary
+            ))
+            .disabled(!isEnabled || state == .running)
 
-    @ViewBuilder private var icon: some View {
-        switch state {
-        case .idle: Image(systemName: "network").foregroundStyle(T4.secondary)
-        case .testing: ProgressView()
-        case .passed: Image(systemName: "checkmark").foregroundStyle(T4.success)
-        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(T4.recording)
-        }
-    }
-
-    private var title: String {
-        switch state {
-        case .idle: return L("连接测试", "Connection Test")
-        case .testing: return L("正在连接…", "Connecting…")
-        case .passed: return L("连接正常", "Connected")
-        case .failed: return L("连接失败", "Connection Failed")
-        }
-    }
-
-    private var detail: String {
-        switch state {
-        case .idle:
-            return isEnabled
-                ? L("用当前填写的内容试连一次，不用先保存。", "Tries what's filled in now. No need to save first.")
-                : L("先填好上面的必填项。", "Fill in the required fields above first.")
-        case .testing: return L("最多等 10 秒。", "This takes up to 10 seconds.")
-        case .passed(let ms): return L("响应用时 \(ms) ms", "Responded in \(ms) ms")
-        case .failed(let message): return message
-        }
-    }
-
-    private var detailColor: Color {
-        if case .failed = state { return T4.recording }
-        return T4.secondary
-    }
-}
-
-enum ConnectionTest {
-    enum State: Equatable {
-        case idle
-        case testing
-        case passed(ms: Int)
-        case failed(String)
-    }
-
-    static func llm(_ config: LLMEndpointConfig) async -> State {
-        let started = Date()
-        do {
-            _ = try await ChatClient(config: config).complete(system: nil, user: L("回复“好”。", "Reply with “OK”."), timeout: 10)
-            return .passed(ms: Int(Date().timeIntervalSince(started) * 1000))
-        } catch {
-            return .failed(error.localizedDescription)
-        }
-    }
-}
-
-/// Provider picker contents: the ones saved on this iPhone first, under their
-/// own heading, then the rest. Without any saved, a plain list as before.
-private struct ProviderPickerItems<Item: Hashable, Row: View>: View {
-    let configured: [Item]
-    let others: [Item]
-    @ViewBuilder let row: (Item) -> Row
-
-    var body: some View {
-        if configured.isEmpty {
-            ForEach(others, id: \.self, content: row)
-        } else {
-            Section(L("已配置", "Set Up")) {
-                ForEach(configured, id: \.self, content: row)
-            }
-            Section(L("其他服务商", "Other Providers")) {
-                ForEach(others, id: \.self, content: row)
+            switch state {
+            case .passed(let ms):
+                Label(L("连接正常（\(ms) ms）", "Connected (\(ms) ms)"), systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Ink.forest)
+            case .failed(let msg):
+                Text(msg)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Ink.vermilion)
+                    .multilineTextAlignment(.center)
+            case .idle, .running:
+                EmptyView()
             }
         }
+        .padding(.vertical, 4)
     }
 }

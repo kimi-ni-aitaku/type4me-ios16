@@ -2,37 +2,31 @@ import Foundation
 import Security
 import Type4MeTransferCore
 
-/// The speech services and the text models, synced from the Mac or entered on
-/// the iPhone. One of each is active; the others are kept so Settings can
-/// switch between them without typing keys again. Secrets live in this
-/// device's Keychain only; the keyboard never needs them because all network
-/// calls run in the app.
+/// Speech services and text models, synced from Mac or entered on iPhone.
+/// Cached in memory (zero `SecItemCopyMatching` per keystroke/redraw) and stored
+/// atomically via `SecItemUpdate` (never deleting existing keys before write).
 enum ConfigStore {
     enum Kind: String {
         case asr, llm
-
-        var profilesAccount: String { rawValue + ".profiles" }
     }
 
-    private static let service = "com.type4me.ios.endpoints"
-    private static let metaKey = "importMeta"
+    private struct StoredBundle: Codable, Equatable {
+        var activeASR: Type4MeTransferPayload.Endpoint?
+        var activeLLM: Type4MeTransferPayload.Endpoint?
+        var asrProfiles: [Type4MeTransferPayload.Endpoint] = []
+        var llmProfiles: [Type4MeTransferPayload.Endpoint] = []
+    }
 
     struct ImportMeta: Codable, Equatable {
         var sourceName: String?
         var importedAt: Date
-        /// Last time a service was edited by hand on this iPhone.
         var editedAt: Date?
     }
 
-    /// What to take from a synced payload. Everything by default.
     struct ImportSelection: Equatable {
-        /// Providers of the speech services to keep.
         var asrs: Set<String>
-        /// Becomes the active speech service; must be one of `asrs`.
         var activeASR: String?
-        /// Providers of the text models to keep.
         var llms: Set<String>
-        /// Becomes the active text model; must be one of `llms`.
         var activeLLM: String?
         var modes: Set<String>
         var hotwords: Bool
@@ -53,71 +47,28 @@ enum ConfigStore {
         var isEmpty: Bool { asrs.isEmpty && llms.isEmpty && modes.isEmpty && !hotwords && !snippets && !textOutput }
     }
 
-    static func save(_ payload: Type4MeTransferPayload) throws {
-        try save(payload, selection: ImportSelection(all: payload))
-    }
+    private static let service = "com.type4me.ios.endpoints"
+    private static let bundleAccount = "endpoints.v2"
+    private static let metaKey = "importMeta"
 
-    /// Applies the services part of a sync. Modes go through `ModeLibrary`,
-    /// vocabulary through `VocabularyStore`.
-    static func save(_ payload: Type4MeTransferPayload, selection: ImportSelection) throws {
-        let asrs = payload.allASRs.filter { selection.asrs.contains($0.provider) }
-        try saveProfiles(asrs, active: selection.activeASR, kind: .asr)
-        let llms = payload.allLLMs.filter { selection.llms.contains($0.provider) }
-        try saveProfiles(llms, active: selection.activeLLM, kind: .llm)
-        if !asrs.isEmpty || !llms.isEmpty {
-            let meta = ImportMeta(sourceName: payload.sourceName, importedAt: Date())
-            UserDefaults.standard.set(try JSONEncoder().encode(meta), forKey: metaKey)
-        }
-        refreshSharedFlags()
-    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cachedBundle: StoredBundle?
+    nonisolated(unsafe) private static var cachedMeta: ImportMeta??
 
-    private static func saveProfiles(_ endpoints: [Type4MeTransferPayload.Endpoint], active: String?, kind: Kind) throws {
-        for endpoint in endpoints { upsertProfile(endpoint, kind: kind) }
-        if let first = endpoints.first(where: { $0.provider == active }) ?? endpoints.first {
-            try saveEndpoint(first, account: kind.rawValue)
-        }
-    }
+    // MARK: - Reads (In-Memory Cached)
 
-    /// Saves one service entered in Settings, leaving the other kind alone.
-    static func save(_ endpoint: Type4MeTransferPayload.Endpoint, as kind: Kind) throws {
-        try saveEndpoint(endpoint, account: kind.rawValue)
-        upsertProfile(endpoint, kind: kind)
-        var meta = self.meta ?? ImportMeta(sourceName: nil, importedAt: Date())
-        meta.editedAt = Date()
-        UserDefaults.standard.set(try JSONEncoder().encode(meta), forKey: metaKey)
-        refreshSharedFlags()
-    }
-
-    static func remove(_ kind: Kind) {
-        if let active = active(kind) {
-            let rest = profiles(kind).filter { $0.provider != active.provider }
-            try? saveData(JSONEncoder().encode(rest), account: kind.profilesAccount)
-        }
-        SecItemDelete(query(account: kind.rawValue) as CFDictionary)
-        if asr == nil, llm == nil { UserDefaults.standard.removeObject(forKey: metaKey) }
-        refreshSharedFlags()
-    }
-
-    static var asr: Type4MeTransferPayload.Endpoint? { active(.asr) }
-    static var llm: Type4MeTransferPayload.Endpoint? { active(.llm) }
+    static var asr: Type4MeTransferPayload.Endpoint? { loadBundle().activeASR }
+    static var llm: Type4MeTransferPayload.Endpoint? { loadBundle().activeLLM }
 
     static func active(_ kind: Kind) -> Type4MeTransferPayload.Endpoint? {
-        loadEndpoint(account: kind.rawValue)
+        kind == .asr ? asr : llm
     }
 
-    // MARK: - Profiles
-
-    /// Every service of a kind kept on this iPhone, one per provider.
     static func profiles(_ kind: Kind) -> [Type4MeTransferPayload.Endpoint] {
-        var request = query(account: kind.profilesAccount)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: AnyObject?
-        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data,
-              let profiles = try? JSONDecoder().decode([Type4MeTransferPayload.Endpoint].self, from: data)
-        else { return active(kind).map { [$0] } ?? [] }
-        return profiles
+        let bundle = loadBundle()
+        let list = kind == .asr ? bundle.asrProfiles : bundle.llmProfiles
+        if !list.isEmpty { return list }
+        return active(kind).map { [$0] } ?? []
     }
 
     static var llmProfiles: [Type4MeTransferPayload.Endpoint] { profiles(.llm) }
@@ -126,33 +77,165 @@ enum ConfigStore {
         profiles(kind).first { $0.provider == provider }
     }
 
-    private static func upsertProfile(_ endpoint: Type4MeTransferPayload.Endpoint, kind: Kind) {
-        var profiles = profiles(kind).filter { $0.provider != endpoint.provider }
-        profiles.append(endpoint)
-        try? saveData(JSONEncoder().encode(profiles), account: kind.profilesAccount)
-    }
-
     static var meta: ImportMeta? {
-        guard let data = UserDefaults.standard.data(forKey: metaKey) else { return nil }
-        return try? JSONDecoder().decode(ImportMeta.self, from: data)
+        lock.lock()
+        if let cached = cachedMeta {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let decoded = UserDefaults.standard.data(forKey: metaKey)
+            .flatMap { try? JSONDecoder().decode(ImportMeta.self, from: $0) }
+        lock.lock()
+        cachedMeta = .some(decoded)
+        lock.unlock()
+        return decoded
     }
 
-    static func clearAll() {
-        for account in ["asr", "llm", Kind.asr.profilesAccount, Kind.llm.profilesAccount] {
-            SecItemDelete(query(account: account) as CFDictionary)
+    // MARK: - Writes (Atomic Update + Cache Invalidation)
+
+    static func save(_ payload: Type4MeTransferPayload) throws {
+        try save(payload, selection: ImportSelection(all: payload))
+    }
+
+    static func save(_ payload: Type4MeTransferPayload, selection: ImportSelection) throws {
+        var bundle = loadBundle()
+        let asrs = payload.allASRs.filter { selection.asrs.contains($0.provider) }
+        let llms = payload.allLLMs.filter { selection.llms.contains($0.provider) }
+
+        apply(asrs, active: selection.activeASR, to: &bundle.asrProfiles, activeSlot: &bundle.activeASR)
+        apply(llms, active: selection.activeLLM, to: &bundle.llmProfiles, activeSlot: &bundle.activeLLM)
+
+        try persist(bundle)
+        if !asrs.isEmpty || !llms.isEmpty {
+            saveMeta(ImportMeta(sourceName: payload.sourceName, importedAt: Date()))
         }
-        UserDefaults.standard.removeObject(forKey: metaKey)
         refreshSharedFlags()
     }
 
-    /// Mirrors "is anything configured" into the App Group so the keyboard
-    /// can grey out modes that need the text model.
+    static func save(_ endpoint: Type4MeTransferPayload.Endpoint, as kind: Kind) throws {
+        var bundle = loadBundle()
+        if kind == .asr {
+            bundle.activeASR = endpoint
+            upsert(endpoint, into: &bundle.asrProfiles)
+        } else {
+            bundle.activeLLM = endpoint
+            upsert(endpoint, into: &bundle.llmProfiles)
+        }
+        try persist(bundle)
+        var current = self.meta ?? ImportMeta(sourceName: nil, importedAt: Date())
+        current.editedAt = Date()
+        saveMeta(current)
+        refreshSharedFlags()
+    }
+
+    static func remove(_ kind: Kind) {
+        var bundle = loadBundle()
+        if kind == .asr {
+            if let provider = bundle.activeASR?.provider {
+                bundle.asrProfiles.removeAll { $0.provider == provider }
+            }
+            bundle.activeASR = nil
+        } else {
+            if let provider = bundle.activeLLM?.provider {
+                bundle.llmProfiles.removeAll { $0.provider == provider }
+            }
+            bundle.activeLLM = nil
+        }
+        try? persist(bundle)
+        if bundle.activeASR == nil, bundle.activeLLM == nil {
+            saveMeta(nil)
+        }
+        refreshSharedFlags()
+    }
+
+    static func clearAll() {
+        SecItemDelete(query(account: bundleAccount) as CFDictionary)
+        for legacy in ["asr", "llm", "asr.profiles", "llm.profiles"] {
+            SecItemDelete(query(account: legacy) as CFDictionary)
+        }
+        lock.lock()
+        cachedBundle = StoredBundle()
+        lock.unlock()
+        saveMeta(nil)
+        refreshSharedFlags()
+    }
+
     static func refreshSharedFlags() {
         SharedSettings.asrConfigured = asr.flatMap(PhoneASR.config(for:)) != nil
         SharedSettings.llmConfigured = llm.flatMap(LLMEndpointConfig.init(endpoint:)) != nil
+        DarwinNotifier.post(DarwinName.configChanged)
     }
 
-    // MARK: - Keychain
+    // MARK: - Private Helpers
+
+    private static func apply(
+        _ incoming: [Type4MeTransferPayload.Endpoint],
+        active: String?,
+        to list: inout [Type4MeTransferPayload.Endpoint],
+        activeSlot: inout Type4MeTransferPayload.Endpoint?
+    ) {
+        for item in incoming { upsert(item, into: &list) }
+        if let picked = incoming.first(where: { $0.provider == active }) ?? incoming.first {
+            activeSlot = picked
+        }
+    }
+
+    private static func upsert(_ endpoint: Type4MeTransferPayload.Endpoint, into list: inout [Type4MeTransferPayload.Endpoint]) {
+        list.removeAll { $0.provider == endpoint.provider }
+        list.append(endpoint)
+    }
+
+    private static func saveMeta(_ value: ImportMeta?) {
+        if let value, let data = try? JSONEncoder().encode(value) {
+            UserDefaults.standard.set(data, forKey: metaKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: metaKey)
+        }
+        lock.lock()
+        cachedMeta = .some(value)
+        lock.unlock()
+    }
+
+    private static func loadBundle() -> StoredBundle {
+        lock.lock()
+        if let cached = cachedBundle {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved: StoredBundle
+        if let data = readKeychainData(account: bundleAccount),
+           let decoded = try? JSONDecoder().decode(StoredBundle.self, from: data) {
+            resolved = decoded
+        } else {
+            // Migrate seamlessly from legacy 4-item Keychain layout.
+            let legacy = StoredBundle(
+                activeASR: readKeychainJSON(Type4MeTransferPayload.Endpoint.self, account: "asr"),
+                activeLLM: readKeychainJSON(Type4MeTransferPayload.Endpoint.self, account: "llm"),
+                asrProfiles: readKeychainJSON([Type4MeTransferPayload.Endpoint].self, account: "asr.profiles") ?? [],
+                llmProfiles: readKeychainJSON([Type4MeTransferPayload.Endpoint].self, account: "llm.profiles") ?? []
+            )
+            if legacy.activeASR != nil || legacy.activeLLM != nil || !legacy.asrProfiles.isEmpty || !legacy.llmProfiles.isEmpty {
+                try? writeKeychainData(JSONEncoder().encode(legacy), account: bundleAccount)
+            }
+            resolved = legacy
+        }
+
+        lock.lock()
+        cachedBundle = resolved
+        lock.unlock()
+        return resolved
+    }
+
+    private static func persist(_ bundle: StoredBundle) throws {
+        let data = try JSONEncoder().encode(bundle)
+        try writeKeychainData(data, account: bundleAccount)
+        lock.lock()
+        cachedBundle = bundle
+        lock.unlock()
+    }
 
     private static func query(account: String) -> [String: Any] {
         [
@@ -162,47 +245,48 @@ enum ConfigStore {
         ]
     }
 
-    private static func saveEndpoint(_ endpoint: Type4MeTransferPayload.Endpoint, account: String) throws {
-        try saveData(JSONEncoder().encode(endpoint), account: account)
-    }
-
-    private static func saveData(_ data: Data, account: String) throws {
-        SecItemDelete(query(account: account) as CFDictionary)
-        var item = query(account: account)
-        item[kSecValueData as String] = data
-        // Readable while the phone is locked after first unlock, so a
-        // dictation started from the lock screen keyboard still works.
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+    private static func writeKeychainData(_ data: Data, account: String) throws {
+        let base = query(account: account)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(base as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess { return }
+        if status == errSecItemNotFound {
+            var item = base
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let addStatus = SecItemAdd(item as CFDictionary, nil)
+            guard addStatus == errSecSuccess else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
+            }
+            return
         }
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
     }
 
-    private static func loadEndpoint(account: String) -> Type4MeTransferPayload.Endpoint? {
-        var request = query(account: account)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
+    private static func readKeychainData(account: String) -> Data? {
+        var req = query(account: account)
+        req[kSecReturnData as String] = true
+        req[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
-        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data
-        else { return nil }
-        return try? JSONDecoder().decode(Type4MeTransferPayload.Endpoint.self, from: data)
+        guard SecItemCopyMatching(req as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    private static func readKeychainJSON<T: Decodable>(_ type: T.Type, account: String) -> T? {
+        guard let data = readKeychainData(account: account) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
     }
 }
 
-/// Display names for provider IDs that arrive from the Mac, from the same
-/// provider enums the Mac uses.
 enum ProviderNames {
     static func asr(_ id: String) -> String { PhoneASR.name(id) }
-
-    static func llm(_ id: String) -> String {
-        LLMProvider(rawValue: id)?.displayName ?? id
-    }
+    static func llm(_ id: String) -> String { LLMProvider(rawValue: id)?.displayName ?? id }
 }
 
-/// Settings › Text Output, stored under the Mac's own keys so the shared
-/// `TextOutputFormatter` reads it exactly as it does on the Mac.
+/// Settings › Text Output, backed by the Mac-compatible keys read by `TextOutputFormatter`.
 enum TextOutputSettings {
     static let trailingPunctuationKey = "tf_stripTrailingPunctuation"
 
@@ -221,14 +305,12 @@ enum TextOutputSettings {
         set { UserDefaults.standard.set(newValue, forKey: CornerQuotePreference.storageKey) }
     }
 
-    /// Takes the Mac's values; any this build doesn't know are left as they are.
     static func apply(_ synced: Type4MeTransferPayload.TextOutput) {
         if let mode = synced.cjkSpacing.flatMap(CJKSpacingMode.init(rawValue:)) { cjkSpacing = mode }
         if let mode = synced.trailingPunctuation.flatMap(TrailingPunctuationMode.init(rawValue:)) { trailingPunctuation = mode }
         if let on = synced.cornerQuotes { cornerQuotes = on }
     }
 
-    /// Final formatting for a dictation, with the mode's own punctuation.
     static func format(_ text: String, mode: ModeDefinition?) -> String {
         let punctuation = mode?.punctuation.flatMap(ModePunctuationMode.init(rawValue:)) ?? .inherit
         return TextOutputFormatter.format(text, options: .current(modePunctuation: punctuation))
@@ -260,7 +342,6 @@ enum TextOutputSettings {
         }
     }
 
-    /// One line for the import screen.
     static func summary(_ synced: Type4MeTransferPayload.TextOutput) -> String {
         var parts: [String] = []
         if let mode = synced.cjkSpacing.flatMap(CJKSpacingMode.init(rawValue:)) {

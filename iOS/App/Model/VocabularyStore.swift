@@ -1,12 +1,7 @@
 import Foundation
 import Type4MeTransferCore
 
-/// Hotwords and snippets, the iPhone's copy of the Mac's Vocabulary page.
-///
-/// Hotwords go to the speech service as recognition hints; snippets rewrite
-/// the transcript before any mode processes it, the same order as the Mac.
-/// Both live in the app only: the keyboard never sees the transcript before
-/// the app has finished with it.
+/// Hotwords and snippets with O(1) lookup sets and off-main-thread JSON persistence.
 @MainActor
 final class VocabularyStore: ObservableObject {
     typealias Snippet = Type4MeTransferPayload.Snippet
@@ -16,7 +11,10 @@ final class VocabularyStore: ObservableObject {
     @Published private(set) var hotwords: [String] = []
     @Published private(set) var snippets: [Snippet] = []
 
-    private struct Saved: Codable {
+    private var hotwordSet: Set<String> = []
+    private var triggerIndex: [String: Int] = [:]
+
+    private struct Saved: Codable, Sendable {
         var hotwords: [String]
         var snippets: [Snippet]
     }
@@ -24,54 +22,47 @@ final class VocabularyStore: ObservableObject {
     private let fileURL: URL
 
     init(fileURL: URL? = nil) {
-        if let fileURL {
-            self.fileURL = fileURL
-        } else {
-            let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            self.fileURL = dir.appendingPathComponent("vocabulary.json")
-        }
-        if let data = try? Data(contentsOf: self.fileURL),
-           let saved = try? JSONDecoder().decode(Saved.self, from: data) {
+        self.fileURL = fileURL ?? AsyncJSONStore.appSupportDirectory.appendingPathComponent("vocabulary.json")
+        if let saved = AsyncJSONStore.load(Saved.self, from: self.fileURL) {
             hotwords = saved.hotwords
             snippets = saved.snippets
+            rebuildIndices()
         }
     }
 
     var isEmpty: Bool { hotwords.isEmpty && snippets.isEmpty }
+    var totalCount: Int { hotwords.count + snippets.count }
 
-    /// The transcript with every snippet applied, in list order.
     func apply(to text: String) -> String {
-        SnippetPattern.apply(snippets, to: text)
+        guard !snippets.isEmpty else { return text }
+        return SnippetPattern.apply(snippets, to: text)
     }
 
     // MARK: - Hotwords
 
-    /// False when the word is blank or already in the list.
     @discardableResult
     func addHotword(_ word: String) -> Bool {
-        let word = word.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !word.isEmpty, !containsHotword(word) else { return false }
-        hotwords.insert(word, at: 0)
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = trimmed.lowercased()
+        guard !trimmed.isEmpty, !hotwordSet.contains(key) else { return false }
+        hotwords.insert(trimmed, at: 0)
+        hotwordSet.insert(key)
         persist()
         return true
     }
 
-    /// Adds the new words as one block at the top, in the order given, and
-    /// saves once. Returns how many were added.
     @discardableResult
     func addHotwords(_ words: [String]) -> Int {
         let added = newHotwords(in: words)
         guard !added.isEmpty else { return 0 }
         hotwords.insert(contentsOf: added, at: 0)
+        for word in added { hotwordSet.insert(word.lowercased()) }
         persist()
         return added.count
     }
 
-    /// The words `addHotwords` would add: trimmed, without blanks, words
-    /// already in the list, or repeats. The first spelling of a repeat wins.
     func newHotwords(in words: [String]) -> [String] {
-        var seen = Set(hotwords.map { $0.lowercased() })
+        var seen = hotwordSet
         return words
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
@@ -79,79 +70,106 @@ final class VocabularyStore: ObservableObject {
 
     func deleteHotwords(at offsets: IndexSet) {
         hotwords.remove(atOffsets: offsets)
+        hotwordSet = Set(hotwords.map { $0.lowercased() })
+        persist()
+    }
+
+    func deleteHotword(_ word: String) {
+        hotwords.removeAll { $0 == word }
+        hotwordSet = Set(hotwords.map { $0.lowercased() })
         persist()
     }
 
     func containsHotword(_ word: String) -> Bool {
-        let key = word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return hotwords.contains { $0.lowercased() == key }
+        hotwordSet.contains(word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     // MARK: - Snippets
 
-    /// Adds a snippet, or replaces the one at `index`. Returns false when the
-    /// trigger is blank or another snippet already uses it.
     @discardableResult
-    func saveSnippet(_ snippet: Snippet, replacing index: Int? = nil) -> Bool {
+    func saveSnippet(_ snippet: Snippet, replacingTrigger oldTrigger: String? = nil) -> Bool {
         let trigger = snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trigger.isEmpty else { return false }
-        let clash = snippets.indices.contains { $0 != index && Self.sameTrigger(snippets[$0].trigger, trigger) }
-        guard !clash else { return false }
+        let replacement = snippet.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trigger.isEmpty, !replacement.isEmpty else { return false }
+
+        let newKey = Self.triggerKey(trigger)
+        let oldKey = oldTrigger.map(Self.triggerKey)
+        if let existingIdx = triggerIndex[newKey], oldKey != newKey {
+            _ = existingIdx
+            return false
+        }
+
         let cleaned = Snippet(trigger: trigger, replacement: snippet.replacement)
-        if let index, snippets.indices.contains(index) {
-            snippets[index] = cleaned
+        if let oldKey, let idx = triggerIndex[oldKey] {
+            snippets[idx] = cleaned
         } else {
             snippets.insert(cleaned, at: 0)
         }
+        rebuildTriggerIndex()
         persist()
         return true
     }
 
-    func deleteSnippets(at offsets: IndexSet) {
-        snippets.remove(atOffsets: offsets)
+    func deleteSnippet(trigger: String) {
+        let key = Self.triggerKey(trigger)
+        snippets.removeAll { Self.triggerKey($0.trigger) == key }
+        rebuildTriggerIndex()
         persist()
     }
 
-    // MARK: - Sync
+    func deleteSnippets(at offsets: IndexSet) {
+        snippets.remove(atOffsets: offsets)
+        rebuildTriggerIndex()
+        persist()
+    }
+
+    // MARK: - Sync (O(N) Indexed Preview & Merge)
 
     struct MergeCount: Equatable {
         var added = 0
         var updated = 0
     }
 
-    /// What a sync would change, for the import screen.
     func preview(hotwords incoming: [String]) -> MergeCount {
-        var seen = Set(hotwords.map { $0.lowercased() })
-        let added = incoming.filter { seen.insert($0.lowercased()).inserted }.count
+        var seen = hotwordSet
+        let added = incoming.filter {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && seen.insert(trimmed.lowercased()).inserted
+        }.count
         return MergeCount(added: added)
     }
 
     func preview(snippets incoming: [Snippet]) -> MergeCount {
         var count = MergeCount()
+        var seenNew = Set<String>()
         for snippet in incoming {
-            if let existing = snippets.first(where: { Self.sameTrigger($0.trigger, snippet.trigger) }) {
-                if existing.replacement != snippet.replacement { count.updated += 1 }
-            } else {
+            let key = Self.triggerKey(snippet.trigger)
+            guard !key.isEmpty else { continue }
+            if let idx = triggerIndex[key] {
+                if snippets[idx].replacement != snippet.replacement { count.updated += 1 }
+            } else if seenNew.insert(key).inserted {
                 count.added += 1
             }
         }
         return count
     }
 
-    /// Merges a sync from the Mac. Nothing on this iPhone is removed: new
-    /// hotwords are appended, and a snippet whose trigger already exists
-    /// takes the Mac's replacement.
     func applySync(hotwords incoming: [String], snippets incomingSnippets: [Snippet]) {
         for word in incoming {
-            let word = word.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !word.isEmpty, !containsHotword(word) { hotwords.append(word) }
+            let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            if !trimmed.isEmpty, hotwordSet.insert(key).inserted {
+                hotwords.append(trimmed)
+            }
         }
         for snippet in incomingSnippets {
             let trigger = snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trigger.isEmpty else { continue }
-            if let index = snippets.firstIndex(where: { Self.sameTrigger($0.trigger, trigger) }) {
-                snippets[index].replacement = snippet.replacement
+            let key = Self.triggerKey(trigger)
+            guard !key.isEmpty else { continue }
+            if let idx = triggerIndex[key] {
+                snippets[idx].replacement = snippet.replacement
             } else {
+                triggerIndex[key] = snippets.count
                 snippets.append(Snippet(trigger: trigger, replacement: snippet.replacement))
             }
         }
@@ -161,17 +179,28 @@ final class VocabularyStore: ObservableObject {
     func clear() {
         hotwords = []
         snippets = []
+        hotwordSet.removeAll()
+        triggerIndex.removeAll()
         persist()
     }
 
-    /// Triggers match ignoring case and spaces, so two triggers that differ
-    /// only in those would fire on the same speech.
-    static func sameTrigger(_ a: String, _ b: String) -> Bool {
-        a.filter { !$0.isWhitespace }.lowercased() == b.filter { !$0.isWhitespace }.lowercased()
+    static func triggerKey(_ trigger: String) -> String {
+        trigger.filter { !$0.isWhitespace }.lowercased()
+    }
+
+    private func rebuildIndices() {
+        hotwordSet = Set(hotwords.map { $0.lowercased() })
+        rebuildTriggerIndex()
+    }
+
+    private func rebuildTriggerIndex() {
+        triggerIndex.removeAll(keepingCapacity: true)
+        for (i, snippet) in snippets.enumerated() {
+            triggerIndex[Self.triggerKey(snippet.trigger)] = i
+        }
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(Saved(hotwords: hotwords, snippets: snippets)) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        AsyncJSONStore.saveAsync(Saved(hotwords: hotwords, snippets: snippets), to: fileURL)
     }
 }

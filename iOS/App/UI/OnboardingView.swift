@@ -1,342 +1,302 @@
 import AVFoundation
 import SwiftUI
-import Type4MeTransferCore
 
-/// First-run guide: permissions (keyboard with Full Access, microphone) on one
-/// page, then the Mac import, then a try-it page. The try-it field comes last
-/// because dictating needs every earlier step to be done.
+/// Editorial Ink 3-step onboarding (fully scrollable on iPhone SE 375×667, with Back navigation).
 struct OnboardingView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
-    @State private var step: Step = Self.initialStep
+
+    @State private var step: Step = .permissions
     @State private var micStatus = AVAudioSession.sharedInstance().recordPermission
     @State private var trialText = ""
     @FocusState private var trialFocused: Bool
 
-    enum Step: Int, CaseIterable {
-        case permissions, importConfig, tryIt
-    }
-
-    private static var initialStep: Step {
-        #if DEBUG
-        if let raw = DemoSeed.onboardingStep, let step = Step(rawValue: raw) { return step }
-        #endif
-        return .permissions
-    }
+    enum Step: Int, CaseIterable { case permissions, importConfig, tryIt }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            progress
-            switch step {
-            case .permissions: permissionsStep
-            case .importConfig: importStep
-            case .tryIt: tryItStep
+        VStack(alignment: .leading, spacing: 0) {
+            topProgress
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
+            Hairline()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    switch step {
+                    case .permissions: permissionsStep
+                    case .importConfig: importStep
+                    case .tryIt: tryItStep
+                    }
+                }
+                .padding(20)
             }
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+
+            bottomCTA
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(Ink.paper)
+                .overlay(alignment: .top) { Hairline() }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 24)
-        .padding(.bottom, 16)
-        .frame(maxWidth: ReadableWidth.page, maxHeight: .infinity, alignment: .topLeading)
-        .frame(maxWidth: .infinity)
-        .background(DottedCanvas())
-        // Tapping anywhere outside the field puts the keyboard away.
-        .contentShape(Rectangle())
-        .onTapGesture { trialFocused = false }
+        .background(Ink.paper.ignoresSafeArea())
         .animation(.easeInOut(duration: 0.2), value: step)
         .t4OnChange(of: model.configVersion) { _, _ in
             if step == .importConfig, model.hasConfig { step = .tryIt }
         }
         .t4OnChange(of: scenePhase) { _, phase in
-            // Back from Settings: pick up a microphone change made there.
             if phase == .active { micStatus = AVAudioSession.sharedInstance().recordPermission }
         }
     }
 
-    private var progress: some View {
-        HStack(spacing: 6) {
-            ForEach(Step.allCases, id: \.rawValue) { item in
-                Capsule()
-                    .fill(item.rawValue <= step.rawValue ? T4.ink : T4.ink.opacity(0.12))
-                    .frame(width: 22, height: 5)
+    private var topProgress: some View {
+        HStack(spacing: 10) {
+            if step != .permissions {
+                Button {
+                    if let prev = Step(rawValue: step.rawValue - 1) { step = prev }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Ink.primary)
+                        .frame(width: 30, height: 30)
+                        .background(Ink.surface, in: Circle())
+                        .overlay(Circle().strokeBorder(Ink.hairline, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
             }
-            Text(L("第 \(step.rawValue + 1) 步，共 3 步", "Step \(step.rawValue + 1) of 3"))
-                .font(.system(size: 13))
-                .foregroundStyle(T4.secondary)
-                .padding(.leading, 6)
+            HStack(spacing: 6) {
+                ForEach(Step.allCases, id: \.rawValue) { item in
+                    Capsule()
+                        .fill(item.rawValue <= step.rawValue ? Ink.primary : Ink.hairlineStrong)
+                        .frame(width: item == step ? 28 : 16, height: 4)
+                }
+            }
+            Spacer()
+            Text(L("第 \(step.rawValue + 1) / 3 步", "Step \(step.rawValue + 1) of 3"))
+                .font(Ink.mono(11.5))
+                .foregroundStyle(Ink.tertiary)
         }
     }
 
-    // MARK: 1 · Permissions
+    // MARK: Step 1 · Permissions
 
     private var permissionsStep: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                header(
-                    L("打开键盘和麦克风", "Turn On the Keyboard and Microphone"),
-                    L("键盘负责出字，Type4Me App 负责录音和识别，两个都要打开。", "The keyboard types the text and the Type4Me app does the recording and recognition, so both need to be on.")
-                )
+        VStack(alignment: .leading, spacing: 16) {
+            stepHeader(
+                L("启用键盘与麦克风", "Enable Keyboard & Mic"),
+                L("键盘负责出字，Type4Me 后台负责录音与识别，两者需要配合使用。", "The keyboard inserts text while Type4Me runs speech recognition in the background.")
+            )
 
-                permissionCard(
-                    symbol: "keyboard",
-                    title: L("Type4Me 键盘", "Type4Me Keyboard"),
-                    done: model.keyboardSeen,
-                    doneText: L("已检测到", "Detected")
-                ) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        numbered(1, L("点下面的「前往设置」", "Tap Go to Settings below"))
-                        Divider().overlay(T4.separator)
-                        numbered(2, L("进入「键盘」，打开 Type4Me", "Tap Keyboards and turn on Type4Me"))
-                        Divider().overlay(T4.separator)
-                        numbered(3, L("打开「允许完全访问」", "Turn on Allow Full Access"))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    T4IconBadge(symbol: "keyboard", size: 34)
+                    Text(L("Type4Me 键盘", "Type4Me Keyboard"))
+                        .font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                    if model.keyboardSeen {
+                        T4Badge(text: L("已检测到", "Detected"), tint: Ink.forest, fill: Ink.forestSoft)
                     }
-                    Text(L(
-                        "键盘自己不能用麦克风，要通过完全访问和 Type4Me App 通信。我们不记录你的键入。",
-                        "Keyboards can't use the microphone themselves, so Full Access lets the keyboard talk to the Type4Me app. We don't log what you type."
-                    ))
-                    .font(.system(size: 13))
-                    .foregroundStyle(T4.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 4)
-                    Button(L("前往设置", "Go to Settings")) { openSettings() }
-                        .buttonStyle(SecondaryButtonStyle())
-                        .padding(.top, 8)
                 }
+                Text(L("1. 点「前往设置」→ 键盘 → 开启 Type4Me\n2. 打开「允许完全访问」（仅用于跨进程语音通信）", "1. Tap Open Settings → Keyboards → Type4Me\n2. Enable Allow Full Access for App Group IPC"))
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Ink.secondary)
+                    .lineSpacing(4)
+                Button(L("前往系统设置", "Open Settings")) { AppLinks.openSystemSettings() }
+                    .buttonStyle(SecondaryPaperButtonStyle())
+            }
+            .editorialCard()
 
-                permissionCard(
-                    symbol: "mic",
-                    title: L("麦克风", "Microphone"),
-                    done: micStatus == .granted,
-                    doneText: L("已允许", "Allowed")
-                ) {
-                    Text(L(
-                        "只在你按住键盘上的麦克风时录音，松手就停。打开过一次 Type4Me 之后，它会留在后台待命，不用每次跳回来。",
-                        "Records only while you hold the mic on the keyboard, and stops when you let go. Once Type4Me has been opened, it waits in the background, so you don't need to come back each time."
-                    ))
-                    .font(.system(size: 13))
-                    .foregroundStyle(T4.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    switch micStatus {
-                    case .granted:
-                        EmptyView()
-                    case .denied:
-                        Text(L("麦克风被拒绝了，需要到设置里打开。", "Microphone access was denied. Turn it on in Settings."))
-                            .font(.system(size: 13))
-                            .foregroundStyle(T4.recording)
-                        Button(L("前往设置", "Go to Settings")) { openSettings() }
-                            .buttonStyle(SecondaryButtonStyle())
-                    default:
-                        // App Review 5.1.1(iv): the button ahead of the
-                        // system prompt says Continue, not Allow.
-                        Button(L("继续", "Continue")) {
-                            AVAudioSession.sharedInstance().requestRecordPermission { _ in
-                                Task { @MainActor in micStatus = AVAudioSession.sharedInstance().recordPermission }
-                            }
-                        }
-                        .buttonStyle(SecondaryButtonStyle())
-                        .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    T4IconBadge(symbol: "mic", size: 34)
+                    Text(L("麦克风权限", "Microphone Access"))
+                        .font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                    if micStatus == .granted {
+                        T4Badge(text: L("已允许", "Allowed"), tint: Ink.forest, fill: Ink.forestSoft)
                     }
+                }
+                Text(L("仅在按住键盘录音胶囊时采集音频，松手立即释放麦克风。", "Captures audio strictly while dictating; released immediately on stop."))
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Ink.secondary)
+
+                if micStatus == .denied {
+                    Button(L("去系统设置开启麦克风", "Enable Mic in Settings")) { AppLinks.openSystemSettings() }
+                        .buttonStyle(SecondaryPaperButtonStyle())
+                } else if micStatus != .granted {
+                    Button(L("继续", "Continue")) {
+                        AVAudioSession.sharedInstance().requestRecordPermission { _ in
+                            Task { @MainActor in micStatus = AVAudioSession.sharedInstance().recordPermission }
+                        }
+                    }
+                    .buttonStyle(SecondaryPaperButtonStyle())
                 }
             }
-            .padding(.bottom, 8)
-        }
-        .scrollIndicators(.hidden)
-        .safeAreaInset(edge: .bottom) {
-            Button(L("下一步", "Next")) { step = .importConfig }
-                .buttonStyle(PrimaryButtonStyle())
-                .disabled(micStatus != .granted)
-                .opacity(micStatus == .granted ? 1 : 0.4)
-                .padding(.top, 8)
+            .editorialCard()
         }
     }
 
-    // MARK: 2 · Import
+    // MARK: Step 2 · Import
 
     private var importStep: some View {
         VStack(alignment: .leading, spacing: 16) {
-            header(
-                L("从 Mac 同步配置", "Sync Your Setup from Mac"),
-                L("把 Mac 上的识别服务和处理模型带过来，不用在手机上再填一遍 API Key。", "Bring over the speech service and text model from your Mac. No need to type your API keys again.")
+            stepHeader(
+                L("同步识别与润色模型", "Sync Your Models"),
+                L("打开 Mac 版 Type4Me 侧边栏「手机版」，扫一下二维码即可把豆包 / Gemini 配置与词库完整带过来。", "Open Mobile in Type4Me on your Mac and scan the QR code to import models & vocabulary.")
             )
 
-            VStack(alignment: .leading, spacing: 0) {
-                numbered(1, L("在 Mac 版 Type4Me 的侧边栏打开「手机版」", "In Type4Me on your Mac, open Mobile in the sidebar"))
-                Divider().overlay(T4.separator)
-                numbered(2, L("点下面的「扫码同步」，对准 Mac 上的二维码", "Tap Scan to Sync below and point it at the code on your Mac"))
-                Divider().overlay(T4.separator)
-                numbered(3, L("码会自动轮播时保持对准，扫齐后选择要导入的内容", "If the codes cycle, keep pointing until all are in, then choose what to import"))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    T4IconBadge(symbol: "qrcode.viewfinder", size: 38)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("扫码同步 Mac 配置", "Scan Mac QR Code"))
+                            .font(.system(size: 16, weight: .semibold))
+                        Text(L("支持多帧动态码，自动合并热词和片段替换", "Supports multi-frame QR codes with smart merge"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Ink.secondary)
+                    }
+                }
+                Button(L("打开扫码器", "Open Scanner")) { model.openScanner() }
+                    .buttonStyle(PrimaryInkButtonStyle())
             }
-            .padding(.horizontal, 16)
-            .background(T4.card, in: RoundedRectangle(cornerRadius: T4.cornerCard, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: T4.cornerCard, style: .continuous).strokeBorder(T4.border, lineWidth: 1))
+            .editorialCard()
 
             if model.hasConfig {
-                Label(L("已导入配置", "Setup imported"), systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(T4.success)
-                    .font(.system(size: 15, weight: .semibold))
-            }
-
-            Spacer(minLength: 0)
-            VStack(spacing: 10) {
-                if !model.hasConfig {
-                    Button {
-                        model.showsScanner = true
-                    } label: {
-                        Label(L("扫码同步", "Scan to Sync"), systemImage: "qrcode.viewfinder")
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                }
-                Button(model.hasConfig ? L("下一步", "Next") : L("稍后再导入", "Import Later")) { step = .tryIt }
-                    .buttonStyle(model.hasConfig ? AnyButtonStyle(PrimaryButtonStyle()) : AnyButtonStyle(SecondaryButtonStyle()))
+                Label(L("已检测到有效识别服务配置", "Speech service configured"), systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Ink.forest)
             }
         }
     }
 
-    // MARK: 3 · Try it
+    // MARK: Step 3 · Try It
 
     private var tryItStep: some View {
         VStack(alignment: .leading, spacing: 16) {
-            LiquidGlassOrb(meter: model.session.meter, size: 72)
-                .padding(.top, 4)
-            header(
-                L("试一试", "Try It"),
-                model.hasConfig
-                    ? L("点下面的输入框，按 🌐 切到 Type4Me，按住麦克风说一句，松手就出字。", "Tap the field below, press 🌐 to switch to Type4Me, then hold the mic and say something. Let go to insert it.")
-                    : L("还没导入配置，现在说话识别不了。可以随时在首页的「从 Mac 同步」里导入。", "Nothing is imported yet, so speech can't be recognized. You can import anytime from Sync from Mac on the Home tab.")
+            stepHeader(
+                L("试说一句话", "Try Dictating"),
+                L("点下面输入框，切到 Type4Me 键盘，按住深色胶囊说一句试试手感。", "Tap below, switch to the Type4Me keyboard, and hold the capsule to speak.")
             )
 
-            HStack(spacing: 8) {
-                Image(systemName: model.keyboardSeen ? "checkmark.circle.fill" : "keyboard")
-                    .foregroundStyle(model.keyboardSeen ? T4.success : T4.tertiary)
-                Text(model.keyboardSeen
-                    ? L("已检测到 Type4Me 键盘", "Type4Me keyboard detected")
-                    : L("切到 Type4Me 键盘后这里会打勾", "This checks off once you switch to the Type4Me keyboard"))
-                    .font(.system(size: 14, weight: model.keyboardSeen ? .semibold : .regular))
-                    .foregroundStyle(model.keyboardSeen ? T4.success : T4.secondary)
-            }
-
-            TextField(L("点这里调出键盘", "Tap here to bring up the keyboard"), text: $trialText, axis: .vertical)
-                .focused($trialFocused)
+            TextField(L("点这里调出 Type4Me 键盘…", "Tap here to bring up Type4Me…"), text: $trialText, axis: .vertical)
                 .lineLimit(3...6)
                 .font(.system(size: 16))
+                .focused($trialFocused)
                 .padding(14)
-                .background(T4.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(T4.border, lineWidth: 1))
-
-            if trialFocused {
-                Button {
-                    trialFocused = false
-                } label: {
-                    Label(L("收起键盘", "Hide Keyboard"), systemImage: "keyboard.chevron.compact.down")
-                        .font(.system(size: 14, weight: .medium))
-                        .padding(.horizontal, 14)
-                        .frame(height: 34)
+                .editorialCard(padding: 0)
+                .onAppear {
+                    if model.hasConfig && model.micGranted && !model.session.isActive {
+                        model.startSession(trigger: L("引导试用", "onboarding trial"))
+                    }
                 }
-                .t4GlassButtonStyle()
-                .tint(T4.ink)
-                .accessibilityIdentifier("onboarding.hideKeyboard")
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .transition(.opacity)
-            }
+        }
+    }
 
-            Spacer(minLength: 0)
-            Button(L("开始使用", "Get Started")) {
+    // MARK: Bottom CTA
+
+    @ViewBuilder
+    private var bottomCTA: some View {
+        switch step {
+        case .permissions:
+            Button(L("下一步", "Next")) { step = .importConfig }
+                .buttonStyle(PrimaryInkButtonStyle(
+                    accent: micStatus == .granted ? Ink.primary : Ink.surfaceMuted,
+                    foreground: micStatus == .granted ? Ink.paper : Ink.tertiary
+                ))
+                .disabled(micStatus != .granted)
+        case .importConfig:
+            HStack(spacing: 10) {
+                Button(L("稍后手动配置", "Set Up Later")) {
+                    model.completeOnboarding()
+                }
+                .buttonStyle(SecondaryPaperButtonStyle())
+
+                if model.hasConfig {
+                    Button(L("下一步", "Next")) { step = .tryIt }
+                        .buttonStyle(PrimaryInkButtonStyle())
+                }
+            }
+        case .tryIt:
+            Button(L("开始使用 Type4Me", "Start Using Type4Me")) {
                 trialFocused = false
                 model.completeOnboarding()
             }
-            .buttonStyle(PrimaryButtonStyle())
+            .buttonStyle(PrimaryInkButtonStyle())
         }
-        .animation(.easeInOut(duration: 0.15), value: trialFocused)
-        // The keyboard can close itself (its own hide key) without SwiftUI
-        // focus noticing; keep the in-app button in step with it.
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            trialFocused = false
-        }
-        .onAppear { startSessionForTrial() }
     }
 
-    /// The try-it field only works with a live session; normally it starts
-    /// once onboarding is finished.
-    private func startSessionForTrial() {
-        guard model.hasConfig, micStatus == .granted, !model.session.isActive else { return }
-        model.startSession(trigger: L("引导试用", "onboarding try-it"))
-    }
-
-    // MARK: Pieces
-
-    private func permissionCard<Content: View>(
-        symbol: String,
-        title: String,
-        done: Bool,
-        doneText: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: symbol)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(T4.ink)
-                    .frame(width: 34, height: 34)
-                    .t4GlassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                Text(title)
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(T4.ink)
-                Spacer(minLength: 0)
-                if done {
-                    Label(doneText, systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(T4.success)
-                }
-            }
-            content()
-        }
-        .t4Card(padding: 16)
-    }
-
-    private func header(_ title: String, _ subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func stepHeader(_ title: String, _ subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.system(size: 30, weight: .heavy))
-                .foregroundStyle(T4.ink)
+                .font(Ink.serif(28, weight: .bold))
+                .foregroundStyle(Ink.primary)
             Text(subtitle)
-                .font(.system(size: 16))
-                .foregroundStyle(T4.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func numbered(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text("\(number)")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(T4.background)
-                .frame(width: 24, height: 24)
-                .background(T4.ink, in: Circle())
-            Text(text)
-                .font(.system(size: 15))
-                .foregroundStyle(T4.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 11)
-    }
-
-    private func openSettings() {
-        if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
+                .font(.system(size: 14.5))
+                .foregroundStyle(Ink.secondary)
+                .lineSpacing(3)
         }
     }
 }
 
-/// Lets one call site switch between two button styles.
-struct AnyButtonStyle: ButtonStyle {
-    private let make: (Configuration) -> AnyView
+/// Scrollable AI Consent sheet (safe on iPhone SE 375×667 and large Dynamic Type).
+struct AIConsentView: View {
+    @EnvironmentObject private var model: AppModel
 
-    init<S: ButtonStyle>(_ style: S) {
-        make = { AnyView(style.makeBody(configuration: $0)) }
-    }
+    private var recipients: [AIConsent.Recipient] { AIConsent.recipients }
 
-    func makeBody(configuration: Configuration) -> some View {
-        make(configuration)
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(L("数据发送确认", "Before Sending Audio & Text"))
+                        .font(Ink.serif(26, weight: .bold))
+                        .foregroundStyle(Ink.primary)
+                        .padding(.top, 8)
+
+                    Text(L(
+                        "Type4Me 直连你自己配置的云端服务，不经过任何第三方中转服务器。以下服务将接收对应数据：",
+                        "Type4Me connects directly to the services you configured. They will receive:"
+                    ))
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(Ink.secondary)
+                    .lineSpacing(3)
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(recipients.enumerated()), id: \.element.key) { idx, item in
+                            if idx > 0 { Hairline() }
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(item.name)
+                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .foregroundStyle(Ink.primary)
+                                Text(item.receives)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Ink.secondary)
+                                    .lineSpacing(2.5)
+                            }
+                            .padding(16)
+                        }
+                    }
+                    .editorialCard(padding: 0)
+                }
+                .padding(20)
+            }
+            .scrollIndicators(.hidden)
+
+            VStack(spacing: 10) {
+                Button(L("同意并开启会话", "Agree & Start")) {
+                    model.answerAIConsent(agreed: true)
+                }
+                .buttonStyle(PrimaryInkButtonStyle())
+
+                Button(L("暂不同意", "Not Now")) {
+                    model.answerAIConsent(agreed: false)
+                }
+                .buttonStyle(SecondaryPaperButtonStyle())
+            }
+            .padding(20)
+            .overlay(alignment: .top) { Hairline() }
+        }
+        .background(Ink.paper.ignoresSafeArea())
     }
 }

@@ -1,89 +1,112 @@
 import Foundation
 
-struct HistoryEntry: Codable, Identifiable, Equatable {
+/// Serialized background disk writer for small JSON stores so `@MainActor`
+/// never stalls on synchronous JSON encoding or atomic APFS writes.
+enum AsyncJSONStore {
+    private static let queue = DispatchQueue(label: "com.type4me.ios.jsonstore", qos: .utility)
+
+    static let appSupportDirectory: URL = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    static func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    static func saveAsync<T: Encodable & Sendable>(_ value: T, to url: URL) {
+        queue.async {
+            guard let data = try? JSONEncoder().encode(value) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+struct HistoryEntry: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var date = Date()
     var mode: DictationMode
     var rawText: String
     var finalText: String
-    /// Inserted into the text field, or only copied because the field changed.
     var delivered: Delivery
     var note: String?
 
-    enum Delivery: String, Codable {
+    enum Delivery: String, Codable, Sendable {
         case inserted
         case copied
         case failed
     }
 }
 
-/// Recent dictations, kept on this device only.
+/// Recent dictations with pre-computed summary metrics and off-main-thread persistence.
 @MainActor
 final class HistoryStore: ObservableObject {
     @Published private(set) var entries: [HistoryEntry] = []
-    private let limit = 300
+    @Published private(set) var todayCharacterCount = 0
+    @Published private(set) var totalCharacterCount = 0
+    @Published private(set) var deliveredCount = 0
 
-    private var fileURL: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("history.json")
-    }
+    private let limit = 300
+    private let fileURL = AsyncJSONStore.appSupportDirectory.appendingPathComponent("history.json")
 
     init() {
-        if let data = try? Data(contentsOf: fileURL),
-           let saved = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
-            entries = saved
-        }
+        entries = AsyncJSONStore.load([HistoryEntry].self, from: fileURL) ?? []
+        recomputeStats()
     }
 
     func add(_ entry: HistoryEntry) {
         entries.insert(entry, at: 0)
         if entries.count > limit { entries.removeLast(entries.count - limit) }
-        persist()
+        recomputeStats()
+        AsyncJSONStore.saveAsync(entries, to: fileURL)
     }
 
     func update(id: UUID, delivery: HistoryEntry.Delivery) {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[index].delivered = delivery
-        persist()
+        recomputeStats()
+        AsyncJSONStore.saveAsync(entries, to: fileURL)
     }
 
-    func delete(id: UUID) throws {
+    func delete(id: UUID) {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        var remaining = entries
-        remaining.remove(at: index)
-        try write(remaining)
-        entries = remaining
+        entries.remove(at: index)
+        recomputeStats()
+        AsyncJSONStore.saveAsync(entries, to: fileURL)
     }
 
     func clear() {
         entries.removeAll()
-        persist()
+        recomputeStats()
+        AsyncJSONStore.saveAsync(entries, to: fileURL)
     }
 
-    var todayCharacterCount: Int {
+    func refreshDayRollover() {
+        recomputeStats()
+    }
+
+    private func recomputeStats() {
         let calendar = Calendar.current
-        return entries
-            .filter { calendar.isDateInToday($0.date) && $0.delivered != .failed }
-            .reduce(0) { $0 + $1.finalText.count }
-    }
-
-    var totalCharacterCount: Int {
-        entries.filter { $0.delivered != .failed }.reduce(0) { $0 + $1.finalText.count }
-    }
-
-    private func persist() {
-        try? write(entries)
-    }
-
-    private func write(_ entries: [HistoryEntry]) throws {
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: fileURL, options: .atomic)
+        var today = 0
+        var total = 0
+        var count = 0
+        for entry in entries where entry.delivered != .failed {
+            let len = entry.finalText.count
+            total += len
+            count += 1
+            if calendar.isDateInToday(entry.date) {
+                today += len
+            }
+        }
+        todayCharacterCount = today
+        totalCharacterCount = total
+        deliveredCount = count
     }
 }
 
-/// What happened in the voice session, newest first. Shown under Settings so
-/// a device test can be read back without Xcode attached.
+/// In-app session diagnostics log mirrored into `SharedLog`.
 @MainActor
 final class DiagnosticsLog: ObservableObject {
     struct Line: Identifiable, Equatable {
@@ -99,12 +122,6 @@ final class DiagnosticsLog: ObservableObject {
         if lines.count > 120 { lines.removeLast() }
         SharedLog.add(text)
     }
-
-    var exportText: String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return lines.reversed().map { "\(formatter.string(from: $0.date)) \($0.text)" }.joined(separator: "\n")
-    }
 }
 
 enum AppSettings {
@@ -112,31 +129,20 @@ enum AppSettings {
         static let timeout = "sessionTimeoutMinutes"
         static let onboarded = "onboardingCompleted"
         static let aiConsent = "aiSharingConsent"
-        static let dismissedUpdate = "dismissedUpdateBuild"
         static let syncedFromMac = "syncedFromMac"
+        static let asrUID = "asrUID"
     }
 
-    /// The update the user closed on Home, as `version(build)`.
-    static var dismissedUpdateBuild: String? {
-        get { UserDefaults.standard.string(forKey: Key.dismissedUpdate) }
-        set { UserDefaults.standard.set(newValue, forKey: Key.dismissedUpdate) }
-    }
-
-    /// Services the user agreed to send speech and text to (`AIConsent`).
     static var aiConsentKeys: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: Key.aiConsent) ?? []) }
         set { UserDefaults.standard.set(newValue.sorted(), forKey: Key.aiConsent) }
     }
 
-    /// 0 means never close automatically.
     static var sessionTimeoutMinutes: Int {
         get { UserDefaults.standard.object(forKey: Key.timeout) as? Int ?? 60 }
         set { UserDefaults.standard.set(newValue, forKey: Key.timeout) }
     }
 
-    /// Something came over from the Mac at least once. Until then Settings
-    /// leads with how to sync. Imports made before this flag existed left
-    /// the Mac's name behind.
     static var syncedFromMac: Bool {
         get { UserDefaults.standard.bool(forKey: Key.syncedFromMac) || ConfigStore.meta?.sourceName != nil }
         set { UserDefaults.standard.set(newValue, forKey: Key.syncedFromMac) }
@@ -147,11 +153,10 @@ enum AppSettings {
         set { UserDefaults.standard.set(newValue, forKey: Key.onboarded) }
     }
 
-    /// Stable per-install ID sent to Volcengine as `user.uid`.
     static var asrUID: String {
-        if let saved = UserDefaults.standard.string(forKey: "asrUID") { return saved }
+        if let saved = UserDefaults.standard.string(forKey: Key.asrUID) { return saved }
         let uid = UUID().uuidString
-        UserDefaults.standard.set(uid, forKey: "asrUID")
+        UserDefaults.standard.set(uid, forKey: Key.asrUID)
         return uid
     }
 }

@@ -16,12 +16,43 @@ struct Type4MeApp: App {
                 .environmentObject(model.log)
                 .onOpenURL { model.handle(url: $0) }
                 .t4OnChange(of: scenePhase) { _, phase in
-                    model.log.add(L("App 状态：\(phase)（会话\(model.session.status)）", "App state: \(phase) (session \(model.session.status))"))
+                    model.log.add(L("App 状态：\(phase)（会话 \(model.session.status)）", "App phase: \(phase) (\(model.session.status))"))
                     if phase == .active { model.didBecomeActive() }
-                    // The go-back screen has done its job once the user
-                    // has left; next time the app opens on Home.
                     if phase == .background { model.showsSessionStarted = false }
                 }
+        }
+    }
+}
+
+enum AppLinks {
+    @MainActor
+    static func openSystemSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+}
+
+enum AppTab: Hashable {
+    case home, vocabulary, settings
+}
+
+struct PendingImport: Identifiable {
+    let id = UUID()
+    let payload: Type4MeTransferPayload
+}
+
+/// Single modal coordinator preventing iOS 16 simultaneous-sheet presentation drops.
+enum ActiveSheet: Identifiable {
+    case scanner(seed: String?)
+    case importPayload(PendingImport)
+    case aiConsent
+
+    var id: String {
+        switch self {
+        case .scanner(let seed): return "scanner:\(seed ?? "")"
+        case .importPayload(let p): return "import:\(p.id.uuidString)"
+        case .aiConsent: return "consent"
         }
     }
 }
@@ -34,61 +65,74 @@ final class AppModel: ObservableObject {
 
     @Published var onboardingCompleted = AppSettings.onboardingCompleted
     @Published var keyboardSeen = SharedSettings.keyboardLastSeen != nil
-    /// A scanned sync waiting for the user to pick what to import.
-    @Published var pendingImport: PendingImport?
+    @Published var activeSheet: ActiveSheet?
     @Published var showsSessionStarted = false
-    /// Asking to send speech and text to the configured services (`AIConsent`).
-    @Published var showsAIConsent = false
-    private var pendingSessionStart: (trigger: String, confirm: Bool)?
     @Published var configVersion = 0
     @Published var tab: AppTab = .home
-    /// Pages pushed on the Settings tab, so other tabs can open one directly.
     @Published var settingsPath: [SettingsRoute] = []
-    @Published var showsScanner = false
-    /// A code already scanned by the system camera, handed to the scanner.
-    @Published var scannerSeed: String?
-    /// Changing it rebuilds the interface in the new language.
     @Published private(set) var language = AppLanguage.current
+
+    private var queuedSheet: ActiveSheet?
+    private var pendingSessionStart: (trigger: String, confirm: Bool)?
+    private var keyboardToken: DarwinNotifier.Token?
 
     init() {
         session = VoiceSession(history: history, log: log)
         ConfigStore.refreshSharedFlags()
-        // Before the keyboard next reads the library.
         ModeLibrary.addIntelliSenseIfNeeded()
-        DarwinNotifier.shared.observe(DarwinName.keyboardAppeared) { [weak self] in
-            guard let self else { return }
-            self.keyboardSeen = true
-            // A keyboard that shows up mid-run is usually a new keyboard
-            // process after the old one died.
-            let status = self.session.status
-            if status == .recording || status == .processing {
-                self.log.add(L("\(status) 时键盘重新出现了", "The keyboard reappeared while \(status)"))
+        keyboardToken = DarwinNotifier.shared.observe(DarwinName.keyboardAppeared) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.keyboardSeen = true
+                if self.session.status == .recording || self.session.status == .processing {
+                    self.log.add(L("\(self.session.status) 时键盘重新出现", "Keyboard reappeared during \(self.session.status)"))
+                }
             }
         }
-        #if DEBUG
-        DemoSeed.apply(to: self)
-        #endif
     }
 
     var hasConfig: Bool { ConfigStore.asr != nil }
-
     var micGranted: Bool { AVAudioSession.sharedInstance().recordPermission == .granted }
 
+    func present(_ sheet: ActiveSheet) {
+        if activeSheet != nil {
+            queuedSheet = sheet
+            activeSheet = nil
+        } else {
+            activeSheet = sheet
+        }
+    }
+
+    func sheetDismissed() {
+        guard let next = queuedSheet else { return }
+        queuedSheet = nil
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            if self.activeSheet == nil {
+                self.activeSheet = next
+            }
+        }
+    }
+
+    func openScanner(seed: String? = nil) {
+        present(.scanner(seed: seed))
+    }
+
+    func finishScan(payload: Type4MeTransferPayload) {
+        present(.importPayload(PendingImport(payload: payload)))
+    }
+
     func handle(url: URL) {
-        guard url.scheme == SharedContainer.urlScheme else { return }
-        switch url.host {
-        case Type4MeTransferCodec.urlHost:
-            // A whole setup in one code goes straight to the import page. One
-            // code of a series, or one that can't be read, continues in the
-            // scanner, which collects the rest and explains failures.
+        guard url.scheme?.lowercased() == SharedContainer.urlScheme else { return }
+        switch url.host?.lowercased() {
+        case Type4MeTransferCodec.urlHost.lowercased():
             if let payload = try? Type4MeTransferCodec.decode(url.absoluteString) {
-                pendingImport = PendingImport(payload: payload)
+                present(.importPayload(PendingImport(payload: payload)))
             } else {
-                scannerSeed = url.absoluteString
-                showsScanner = true
+                openScanner(seed: url.absoluteString)
             }
         case "session":
-            startSession(trigger: L("从键盘跳转", "opened from the keyboard"), confirm: true)
+            startSession(trigger: L("从键盘跳转", "opened from keyboard"), confirm: true)
         case "settings":
             tab = .settings
             settingsPath = []
@@ -97,46 +141,51 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Opening the app is enough to arm dictation: the session starts here,
-    /// in the foreground, and the keyboard can use it after the user leaves.
-    /// nil follows the system language.
     func setLanguage(_ override: AppLanguage?) {
         AppLanguage.override = override
         language = AppLanguage.current
+        DarwinNotifier.post(DarwinName.configChanged)
     }
 
     func didBecomeActive() {
-        // The system language may have changed while we were away.
+        AppLanguage.reload()
         if language != AppLanguage.current { language = AppLanguage.current }
         keyboardSeen = SharedSettings.keyboardLastSeen != nil
+        history.refreshDayRollover()
         session.appDidBecomeActive()
-        UpdateCheck.shared.checkIfDue()
         guard onboardingCompleted, hasConfig, micGranted, !session.isActive else { return }
+        // Don't interrupt an active import or scanner sheet with AI consent.
+        guard activeSheet == nil else { return }
         startSession(trigger: L("打开 App", "app opened"))
     }
 
-    /// Starts the voice session once the user has agreed to send speech and
-    /// text to the configured services; otherwise asks first and starts it
-    /// from the answer. `confirm` shows the "session on" page afterwards.
     func startSession(trigger: String, confirm: Bool = false) {
         guard AIConsent.isGranted else {
             pendingSessionStart = (trigger, confirm)
-            showsAIConsent = true
+            present(.aiConsent)
             return
         }
         session.startSession(trigger: trigger)
         if confirm, session.isActive { showsSessionStarted = true }
     }
 
+    func toggleSession() {
+        if session.isActive {
+            session.endSession(reason: L("手动关闭", "turned off manually"))
+        } else {
+            startSession(trigger: L("首页开启", "home toggle"))
+        }
+    }
+
     func answerAIConsent(agreed: Bool) {
-        showsAIConsent = false
+        activeSheet = nil
         let pending = pendingSessionStart
         pendingSessionStart = nil
         guard agreed else { return }
         AIConsent.grant()
         log.add(L(
-            "已同意向 \(AIConsent.recipients.map(\.name).joined(separator: "、")) 发送语音和文字",
-            "Agreed to send speech and text to \(AIConsent.recipients.map(\.name).joined(separator: ", "))"
+            "已同意向 \(AIConsent.recipients.map(\.name).joined(separator: "、")) 发送语音与文本",
+            "Granted AI consent for \(AIConsent.recipients.map(\.name).joined(separator: ", "))"
         ))
         if let pending, micGranted, !session.isActive {
             startSession(trigger: pending.trigger, confirm: pending.confirm)
@@ -145,7 +194,7 @@ final class AppModel: ObservableObject {
 
     func revokeAIConsent() {
         AIConsent.revokeAll()
-        session.endSession(reason: L("撤回第三方 AI 服务授权", "third-party AI permission withdrawn"))
+        session.endSession(reason: L("撤回第三方 AI 服务授权", "third-party AI consent withdrawn"))
         configVersion += 1
     }
 
@@ -155,16 +204,12 @@ final class AppModel: ObservableObject {
         didBecomeActive()
     }
 
-    func importConfig(_ payload: Type4MeTransferPayload) throws {
-        try importConfig(payload, selection: ConfigStore.ImportSelection(all: payload))
-    }
-
     func importConfig(_ payload: Type4MeTransferPayload, selection: ConfigStore.ImportSelection) throws {
         try ConfigStore.save(payload, selection: selection)
         let modes = (payload.modes ?? []).filter { selection.modes.contains($0.id) }
         if !modes.isEmpty { ModeStore.shared.applySync(modes) }
-        let hotwords = selection.hotwords ? payload.hotwords ?? [] : []
-        let snippets = selection.snippets ? payload.snippets ?? [] : []
+        let hotwords = selection.hotwords ? (payload.hotwords ?? []) : []
+        let snippets = selection.snippets ? (payload.snippets ?? []) : []
         if !hotwords.isEmpty || !snippets.isEmpty {
             VocabularyStore.shared.applySync(hotwords: hotwords, snippets: snippets)
         }
@@ -176,66 +221,120 @@ final class AppModel: ObservableObject {
         let asrCount = payload.allASRs.filter { selection.asrs.contains($0.provider) }.count
         let llmCount = payload.allLLMs.filter { selection.llms.contains($0.provider) }.count
         log.add(L(
-            "已从 \(payload.sourceName ?? "Mac") 同步：识别服务 \(asrCount) 个，处理模型 \(llmCount) 个，模式 \(modes.count) 个，热词 \(hotwords.count) 个，片段替换 \(snippets.count) 条",
-            "Synced from \(payload.sourceName ?? "Mac"): \(asrCount) speech services, \(llmCount) text models, \(modes.count) modes, \(hotwords.count) hotwords, \(snippets.count) snippets"
+            "已从 \(payload.sourceName ?? "Mac") 同步：识别 \(asrCount)、模型 \(llmCount)、模式 \(modes.count)、热词 \(hotwords.count)、替换 \(snippets.count)",
+            "Synced from \(payload.sourceName ?? "Mac"): \(asrCount) ASR, \(llmCount) LLM, \(modes.count) modes, \(hotwords.count) hotwords, \(snippets.count) snippets"
         ))
-        if onboardingCompleted { didBecomeActive() }
+        // Defer session start until after the ImportView sheet finishes dismissing.
+        if onboardingCompleted, hasConfig, micGranted, !session.isActive {
+            if AIConsent.isGranted {
+                session.startSession(trigger: L("导入配置", "after import"))
+            } else {
+                pendingSessionStart = (L("导入配置", "after import"), false)
+                queuedSheet = .aiConsent
+            }
+        }
     }
-}
 
-enum AppTab: Hashable {
-    case home, settings
-}
-
-struct PendingImport: Identifiable {
-    let id = UUID()
-    let payload: Type4MeTransferPayload
+    func openSettingsRoute(_ route: SettingsRoute) {
+        tab = .settings
+        settingsPath = [route]
+    }
 }
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject private var vocabulary = VocabularyStore.shared
+
+    private var showsDock: Bool {
+        !(model.tab == .settings && !model.settingsPath.isEmpty)
+    }
 
     var body: some View {
         Group {
             if model.onboardingCompleted {
-                // The Mac window's sidebar (Home, Settings) as the iOS 26
-                // Liquid Glass tab bar.
-                TabView(selection: $model.tab) {
-                    NavigationStack { HomeView() }
-                        .tabItem { Label(L("首页", "Home"), systemImage: "house") }
-                        .tag(AppTab.home)
-                    NavigationStack(path: $model.settingsPath) {
-                        SettingsView()
-                            .navigationDestination(for: SettingsRoute.self) { $0.destination }
+                ZStack(alignment: .bottom) {
+                    Group {
+                        switch model.tab {
+                        case .home:
+                            NavigationStack { HomeView() }
+                        case .vocabulary:
+                            NavigationStack { VocabularyStudioView() }
+                        case .settings:
+                            NavigationStack(path: $model.settingsPath) {
+                                SettingsView()
+                                    .navigationDestination(for: SettingsRoute.self) { $0.destination }
+                            }
+                        }
                     }
-                    // Forms stay a reading width on iPhone Duo's inner display.
-                    .readableScrollWidth()
-                    .tabItem { Label(L("设置", "Settings"), systemImage: "gearshape") }
-                    .tag(AppTab.settings)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if showsDock {
+                        EditorialFloatingDock(selection: $model.tab, vocabCount: vocabulary.totalCount)
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 10)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
+                .animation(.spring(response: 0.28, dampingFraction: 0.86), value: showsDock)
             } else {
                 OnboardingView()
             }
         }
-        .tint(T4.ink)
+        .tint(Ink.primary)
         .id(model.language)
         .environment(\.locale, model.language.locale)
-        .sheet(item: $model.pendingImport) { pending in
-            NavigationStack { ImportView(payload: pending.payload) }
+        .sheet(item: $model.activeSheet, onDismiss: { model.sheetDismissed() }) { sheet in
+            switch sheet {
+            case .scanner(let seed):
+                ConfigScannerSheet(seed: seed) { payload in
+                    model.finishScan(payload: payload)
+                }
+            case .importPayload(let pending):
+                NavigationStack { ImportView(payload: pending.payload) }
+            case .aiConsent:
+                AIConsentView()
+                    .interactiveDismissDisabled()
+            }
         }
         .fullScreenCover(isPresented: $model.showsSessionStarted) {
             SessionStartedView()
         }
-        .sheet(isPresented: $model.showsAIConsent) {
-            AIConsentView()
-                .interactiveDismissDisabled()
+    }
+}
+
+/// Editorial Ink floating pill dock (navbar.gallery inspired).
+private struct EditorialFloatingDock: View {
+    @Binding var selection: AppTab
+    let vocabCount: Int
+
+    var body: some View {
+        HStack(spacing: 4) {
+            dockButton(.home, title: L("手稿", "Notes"))
+            dockButton(.vocabulary, title: vocabCount > 0 ? L("词库 \(vocabCount)", "Vocab \(vocabCount)") : L("词库", "Vocab"))
+            dockButton(.settings, title: L("模型与设置", "Settings"))
         }
-        .sheet(isPresented: $model.showsScanner, onDismiss: { model.scannerSeed = nil }) {
-            ConfigScannerSheet(seed: model.scannerSeed) { payload in
-                model.showsScanner = false
-                model.scannerSeed = nil
-                model.pendingImport = PendingImport(payload: payload)
+        .padding(5)
+        .background(Ink.dock, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.22), radius: 16, y: 6)
+    }
+
+    private func dockButton(_ tab: AppTab, title: String) -> some View {
+        let active = selection == tab
+        return Button {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                selection = tab
             }
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? Ink.dock : Ink.dockForeground.opacity(0.76))
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .frame(height: 36)
+                .background(active ? Ink.dockForeground : Color.clear, in: Capsule())
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
     }
 }
