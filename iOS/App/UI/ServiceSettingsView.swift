@@ -99,14 +99,24 @@ struct ASRSettingsView: View {
 
     private var isUnchanged: Bool { initialEndpoint == endpoint }
 
+    private var configuredASRList: [ASRProvider] {
+        PhoneASR.providers.filter { configuredProviders.contains($0.rawValue) }
+    }
+
+    private var otherASRList: [ASRProvider] {
+        PhoneASR.providers.filter { !configuredProviders.contains($0.rawValue) }
+    }
+
     var body: some View {
         Form {
             Section {
                 Picker(L("服务商", "Provider"), selection: $provider) {
                     ProviderPickerItems(
-                        configured: PhoneASR.providers.filter { configuredProviders.contains($0.rawValue) },
-                        others: PhoneASR.providers.filter { !configuredProviders.contains($0.rawValue) }
-                    ) { Text($0.displayName).tag($0) }
+                        configured: configuredASRList,
+                        others: otherASRList
+                    ) { (item: ASRProvider) in
+                        Text(item.displayName).tag(item)
+                    }
                 }
                 if let modeField {
                     Picker(modeField.label, selection: binding(for: modeField)) {
@@ -319,14 +329,24 @@ struct LLMSettingsView: View {
 
     private var isUnchanged: Bool { initialEndpoint == endpoint }
 
+    private var configuredLLMList: [LLMProviderPreset] {
+        LLMProviderPreset.all.filter { configuredProviders.contains($0.id) }
+    }
+
+    private var otherLLMList: [LLMProviderPreset] {
+        LLMProviderPreset.all.filter { !configuredProviders.contains($0.id) }
+    }
+
     var body: some View {
         Form {
             Section(L("处理模型", "Text Model")) {
                 Picker(L("服务商", "Provider"), selection: $providerID) {
                     ProviderPickerItems(
-                        configured: LLMProviderPreset.all.filter { configuredProviders.contains($0.id) },
-                        others: LLMProviderPreset.all.filter { !configuredProviders.contains($0.id) }
-                    ) { Text($0.name).tag($0.id) }
+                        configured: configuredLLMList,
+                        others: otherLLMList
+                    ) { (item: LLMProviderPreset) in
+                        Text(item.name).tag(item.id)
+                    }
                 }
 
                 if !preset.models.isEmpty && !useCustomModel {
@@ -462,7 +482,7 @@ struct LLMSettingsView: View {
 
 // MARK: - Shared Form Primitives
 
-private struct ProviderPickerItems<Item: Identifiable, Label: View>: View {
+private struct ProviderPickerItems<Item: Hashable, Label: View>: View {
     let configured: [Item]
     let others: [Item]
     @ViewBuilder var label: (Item) -> Label
@@ -470,13 +490,13 @@ private struct ProviderPickerItems<Item: Identifiable, Label: View>: View {
     var body: some View {
         if !configured.isEmpty {
             Section(L("已配置", "Configured")) {
-                ForEach(configured) { label($0) }
+                ForEach(configured, id: \.self) { label($0) }
             }
             Section(L("更多服务商", "More Providers")) {
-                ForEach(others) { label($0) }
+                ForEach(others, id: \.self) { label($0) }
             }
         } else {
-            ForEach(others) { label($0) }
+            ForEach(others, id: \.self) { label($0) }
         }
     }
 }
