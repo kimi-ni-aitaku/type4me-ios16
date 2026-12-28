@@ -68,8 +68,9 @@ final class KeyboardModel: ObservableObject {
     /// Automatically flips to `false` if an empty host field ignores `setMarkedText` (e.g. UU Remote).
     @Published private(set) var inlineConfirmed = true
     @Published private(set) var alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
+    @Published private(set) var orbStyle: SharedSettings.OrbStyle = SharedSettings.orbStyle
 
-    /// Read directly at 60 fps by `LivingAuroraStage` / `FluidAcousticWave` via `SharedTelemetryBus` (`mmap`).
+    /// Read directly at frame rate by `SignatureVoiceOrb` via `SharedTelemetryBus` (`mmap`).
     let meter: AudioLevelMeter = {
         let m = AudioLevelMeter()
         m.readsSharedMemory = true
@@ -127,6 +128,7 @@ final class KeyboardModel: ObservableObject {
         mode = SharedSettings.selectedMode
         llmConfigured = SharedSettings.llmConfigured
         alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
+        orbStyle = SharedSettings.orbStyle
         translationTarget = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
         showsTranslatePicker = false
         if !llmConfigured, mode.usesLLM { mode = .quick }
@@ -222,6 +224,7 @@ final class KeyboardModel: ObservableObject {
         language = AppLanguage.current
         llmConfigured = SharedSettings.llmConfigured
         alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
+        orbStyle = SharedSettings.orbStyle
         if !llmConfigured, mode.usesLLM { mode = .quick }
     }
 

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Native-harmonized Center-Anchored Acoustic Keyboard Palette.
+/// Native-harmonized Acoustic Keyboard Palette.
 /// Root backdrop is strictly `Color.clear` so iOS 16's native keyboard plate
 /// blends seamlessly into the bottom Globe bar with zero color seam.
 struct KBPalette {
@@ -18,16 +18,11 @@ struct KBPalette {
     var hairlineStrong: Color { isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.13) }
     var keyShadow: Color { isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.14) }
 
-    /// Signature center acoustic orb (calm matte obsidian).
-    var orbFill: Color { isDark ? Color(hex: 0x1E1F24) : Color(hex: 0x111214) }
-    var orbRing: Color { isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.09) }
-    var orbIcon: Color { .white }
-
     var pillFill: Color { isDark ? Color(hex: 0xF5F5F7) : Color(hex: 0x111214) }
     var pillForeground: Color { isDark ? Color(hex: 0x111214) : Color(hex: 0xFFFFFF) }
     var lockTint: Color { isDark ? Color(hex: 0x34D399) : Color(hex: 0x16A34A) }
     var cancelTint: Color { isDark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626) }
-    var auroraTint: Color { isDark ? Color(hex: 0x2DD4BF) : Color(hex: 0x14B8A6) }
+    var skyTint: Color { isDark ? Color(hex: 0x60A5FA) : Color(hex: 0x5B8FF9) }
 
     init(scheme: ColorScheme, appearance: UIKeyboardAppearance) {
         switch appearance {
@@ -47,9 +42,12 @@ struct KeyboardRootView: View {
     }
 
     private var isIdle: Bool { model.phase == .idle }
+    private var isLocked: Bool { model.phase == .recording(locked: true) }
 
-    private var auroraMood: LivingAuroraField.Mood {
+    private var orbMood: SignatureVoiceOrb.Mood {
         switch model.phase {
+        case .idle:
+            return model.liveness == .needsApp ? .needsApp : .idle
         case .recording(locked: false):
             switch model.holdZone {
             case .cancel: return .cancel
@@ -60,23 +58,15 @@ struct KeyboardRootView: View {
             return .locked
         case .processing:
             return .processing
-        case .idle:
-            return .holding
         }
     }
 
     var body: some View {
         ZStack {
-            // 1. Voice-reactive 60 fps Living Aurora & Concentric Acoustic Ripples
-            //    Originates directly from the center orb where the user's thumb rests!
-            if !isIdle && model.hasFullAccess {
-                LivingAuroraField(
-                    meter: model.meter,
-                    mood: auroraMood,
-                    isDark: palette.isDark,
-                    orbCenterYRatio: model.isCompactHeight ? 0.46 : 0.48
-                )
-                .transition(.opacity)
+            // Subtle sky-mist backdrop ONLY in Sky Cloud style while actively speaking/processing
+            if !isIdle && model.hasFullAccess && model.orbStyle == .skyCloud {
+                SkyAtmosphereBackdrop(meter: model.meter, mood: orbMood, isDark: palette.isDark)
+                    .transition(.opacity)
             }
 
             VStack(spacing: 0) {
@@ -113,19 +103,17 @@ struct KeyboardRootView: View {
     private var showsKeyboardLiveTranscript: Bool {
         guard !isIdle else { return false }
         if model.isCorrecting { return true }
-        // Show live transcript inside keyboard only when the host ignores `setMarkedText`
-        // (e.g. UU Remote / ToDesk) or when the user explicitly enabled always-show in Settings.
         return !model.liveText.isEmpty && (!model.inlineConfirmed || model.alwaysShowKeyboardLiveText)
     }
 
     private var topBarHeight: CGFloat {
         if showsKeyboardLiveTranscript {
-            return model.isCompactHeight ? 50 : 66
+            return model.isCompactHeight ? 50 : 64
         }
         return model.isCompactHeight ? 42 : 48
     }
 
-    // MARK: - Top Bar (Auto Inline Pill vs UU Remote Fallback Transcript)
+    // MARK: - Top Bar
 
     @ViewBuilder
     private var topBar: some View {
@@ -138,8 +126,37 @@ struct KeyboardRootView: View {
                     secondaryColor: palette.secondary
                 )
                 .transition(.opacity)
+            } else if isLocked {
+                // Typeless-grade locked header: clean mode badge on left + crisp circular X on right
+                HStack {
+                    HStack(spacing: 7) {
+                        ZStack {
+                            Image("MarkGlyph")
+                                .resizable()
+                                .renderingMode(.template)
+                                .foregroundStyle(palette.ink)
+                            Image("MarkDot")
+                                .resizable()
+                        }
+                        .frame(width: 18, height: 18)
+                        Text(model.mode.title)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(palette.ink)
+                    }
+                    Spacer()
+                    Button { model.cancelFromKey() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .frame(width: 40, height: 40)
+                            .background(palette.ghostCircle, in: Circle())
+                    }
+                    .buttonStyle(KeyPressStyle(feedback: .modifier))
+                    .accessibilityLabel(L("取消录音", "Cancel recording"))
+                }
+                .padding(.horizontal, 16)
+                .transition(.opacity)
             } else {
-                // Speech is verified streaming right at the cursor — keep top whisper-clean!
                 liveStatusPill
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
@@ -196,10 +213,10 @@ struct KeyboardRootView: View {
 
     private var liveStatusPill: some View {
         let dotColor: Color = {
-            if model.phase == .processing { return palette.auroraTint }
+            if model.phase == .processing { return palette.skyTint }
             if model.holdZone == .cancel { return palette.cancelTint }
             if model.holdZone == .lock { return palette.lockTint }
-            return palette.auroraTint
+            return model.orbStyle == .skyCloud ? palette.skyTint : palette.ink
         }()
 
         let statusText: String = {
@@ -282,21 +299,27 @@ struct KeyboardRootView: View {
         .padding(.horizontal, 10)
     }
 
-    // MARK: - Center-Anchored Living Acoustic Stage (Zero Anchor Jump!)
+    // MARK: - Center-Anchored Iconic Stage
 
     private var micStage: some View {
-        VStack(spacing: model.isCompactHeight ? 4 : 8) {
-            HStack(alignment: .center) {
-                leadingSideControl
-                Spacer()
-                LivingCenterAcousticOrb(model: model, palette: palette)
-                Spacer()
-                trailingSideControl
+        let hidesSideControls = isLocked || model.phase == .processing
+        return VStack(spacing: model.isCompactHeight ? 4 : 10) {
+            ZStack {
+                if !hidesSideControls {
+                    HStack(alignment: .center) {
+                        leadingSideControl
+                        Spacer()
+                        trailingSideControl
+                    }
+                    .padding(.horizontal, 22)
+                    .transition(.opacity)
+                }
+
+                CenterOrbGestureControl(model: model, mood: orbMood, palette: palette)
             }
-            .padding(.horizontal, 22)
 
             Text(micCaption)
-                .font(.system(size: 12.5, weight: model.holdZone == .none ? .medium : .semibold))
+                .font(.system(size: isLocked ? 13.5 : 12.5, weight: model.holdZone == .none ? .medium : .semibold))
                 .foregroundStyle(
                     model.holdZone == .cancel ? palette.cancelTint :
                     (model.holdZone == .lock ? palette.lockTint : palette.secondary)
@@ -310,7 +333,7 @@ struct KeyboardRootView: View {
 
     @ViewBuilder
     private var leadingSideControl: some View {
-        if case .recording = model.phase {
+        if case .recording(locked: false) = model.phase {
             SideActionOrb(
                 systemImage: "xmark",
                 title: L("取消", "Cancel"),
@@ -339,8 +362,7 @@ struct KeyboardRootView: View {
 
     @ViewBuilder
     private var trailingSideControl: some View {
-        switch model.phase {
-        case .recording(locked: false):
+        if case .recording(locked: false) = model.phase {
             SideActionOrb(
                 systemImage: "lock.fill",
                 title: L("锁定", "Lock"),
@@ -350,16 +372,7 @@ struct KeyboardRootView: View {
                 elevated: true,
                 palette: palette
             ) { model.lockFromKey() }
-        case .recording(locked: true):
-            SideActionOrb(
-                systemImage: "checkmark",
-                title: L("完成", "Done"),
-                activeTint: palette.lockTint,
-                armed: true,
-                elevated: true,
-                palette: palette
-            ) { model.finishFromKey() }
-        default:
+        } else {
             DeleteSideKey(model: model, palette: palette, enabled: isIdle)
         }
     }
@@ -367,7 +380,7 @@ struct KeyboardRootView: View {
     private var micCaption: String {
         switch model.phase {
         case .recording(locked: true):
-            return L("轻点中央圆钮或右侧完成", "Tap orb or Done to finish")
+            return L("再次点击以完成", "Tap again to finish")
         case .recording:
             switch model.holdZone {
             case .cancel: return L("松手取消", "Release to cancel")
@@ -431,13 +444,13 @@ struct KeyboardRootView: View {
     }
 }
 
-// MARK: - Center-Anchored Living Acoustic Orb (Voice-Reactive Breathing + Luminous Rim)
+// MARK: - Center Orb Gesture Control (96pt Idle -> 106pt Active)
 
-private struct LivingCenterAcousticOrb: View {
+private struct CenterOrbGestureControl: View {
     @ObservedObject var model: KeyboardModel
+    let mood: SignatureVoiceOrb.Mood
     let palette: KBPalette
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var isTouching = false
     @State private var pressed = false
     @State private var pressStartedAt: Date?
@@ -447,86 +460,33 @@ private struct LivingCenterAcousticOrb: View {
     private static let maxShift: CGFloat = 20
     private static let tapLockWindow: TimeInterval = 0.28
 
-    private var baseDiameter: CGFloat { model.isCompactHeight ? 66 : 86 }
-    private var diameter: CGFloat { isActive ? baseDiameter + 8 : baseDiameter }
+    private var isActive: Bool { model.phase != .idle }
 
-    private var isRecording: Bool {
-        if case .recording = model.phase { return true }
-        return false
+    private var baseDiameter: CGFloat {
+        model.isCompactHeight ? 68 : 94
     }
 
-    private var isLocked: Bool { model.phase == .recording(locked: true) }
-    private var isProcessing: Bool { model.phase == .processing }
-    private var isActive: Bool { isRecording || isProcessing }
-    private var isNeedsApp: Bool { model.phase == .idle && model.liveness == .needsApp }
-
-    private var fillColor: Color {
-        if model.holdZone == .cancel { return palette.cancelTint }
-        if model.holdZone == .lock { return palette.lockTint }
-        if isNeedsApp { return palette.ghostCircle }
-        return palette.orbFill
+    private var activeDiameter: CGFloat {
+        model.isCompactHeight ? 76 : 106
     }
 
     var body: some View {
-        ZStack {
-            // Voice-reactive outer breathing rim & luminous glow ring
-            if isActive && !reduceMotion {
-                VoiceReactiveOrbAura(
-                    meter: model.meter,
-                    processing: isProcessing,
-                    cancelArmed: model.holdZone == .cancel,
-                    lockArmed: model.holdZone == .lock,
-                    baseDiameter: diameter,
-                    palette: palette
-                )
-            } else if !isNeedsApp {
-                Circle()
-                    .stroke(palette.orbRing, lineWidth: 5)
-                    .frame(width: diameter + 6, height: diameter + 6)
-            }
+        let targetDiameter = isActive ? activeDiameter : baseDiameter
 
-            // Core orb body — stays anchored right under the user's thumb!
-            Circle()
-                .fill(fillColor)
-                .frame(width: diameter, height: diameter)
-                .overlay(
-                    Circle().strokeBorder(
-                        isActive
-                            ? Color.white.opacity(0.24)
-                            : (isNeedsApp ? palette.hairlineStrong : Color.white.opacity(palette.isDark ? 0.16 : 0.06)),
-                        lineWidth: isActive ? 1.2 : (isNeedsApp ? 1.25 : 0.75)
-                    )
-                )
-                .shadow(
-                    color: (model.holdZone == .cancel ? palette.cancelTint : (isActive ? palette.auroraTint : Color.black))
-                        .opacity(isActive ? 0.34 : (palette.isDark ? 0.36 : 0.18)),
-                    radius: isActive ? 18 : 12,
-                    y: isActive ? 2 : 4
-                )
-
-            // 60 fps fluid voice wave inside the orb
-            if isRecording || isProcessing {
-                FluidAcousticWave(
-                    meter: model.meter,
-                    style: (isLocked || isProcessing) ? .auroraPills : .orbBars,
-                    processing: isProcessing,
-                    tint: .white,
-                    isDark: palette.isDark
-                )
-                .frame(width: diameter - 20, height: 34)
-            } else {
-                Image(systemName: isNeedsApp ? "mic" : (model.isCorrecting ? "pencil" : "mic.fill"))
-                    .font(.system(size: model.isCompactHeight ? 23 : 29, weight: .medium))
-                    .foregroundStyle(isNeedsApp ? palette.ink : palette.orbIcon)
-                    .t4SymbolReplace()
-            }
-        }
-        .frame(width: baseDiameter + 28, height: baseDiameter + 20)
+        SignatureVoiceOrb(
+            style: model.orbStyle,
+            meter: model.meter,
+            mood: mood,
+            diameter: targetDiameter,
+            isDark: palette.isDark,
+            isCorrecting: model.isCorrecting
+        )
+        .frame(width: activeDiameter + 24, height: activeDiameter + 14)
         .scaleEffect(pressed && !isActive ? 0.94 : 1)
         .offset(x: dragX)
-        .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isActive)
+        .animation(.spring(response: 0.24, dampingFraction: 0.80), value: isActive)
         .animation(.spring(response: 0.20, dampingFraction: 0.82), value: dragX)
-        .animation(.easeOut(duration: 0.12), value: pressed)
+        .animation(.easeOut(duration: 0.11), value: pressed)
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -578,52 +538,6 @@ private struct LivingCenterAcousticOrb: View {
         } else {
             model.micReleased(cancelled: zone == .cancel, locked: zone == .lock || quickTap)
         }
-    }
-}
-
-/// Dynamic voice-reactive breathing halo & orbital shimmer directly hugging the center orb.
-private struct VoiceReactiveOrbAura: View {
-    let meter: AudioLevelMeter
-    let processing: Bool
-    let cancelArmed: Bool
-    let lockArmed: Bool
-    let baseDiameter: CGFloat
-    let palette: KBPalette
-
-    @State private var env = WaveEnvelopeState()
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            let raw = processing ? (0.24 + 0.12 * sin(t * 3.8)) : Double(meter.current)
-            let state = env.step(target: raw, now: t)
-
-            let haloSize = baseDiameter + 4 + CGFloat(state.energy) * 20
-            let rimColor: Color = cancelArmed ? palette.cancelTint : (lockArmed ? palette.lockTint : palette.auroraTint)
-
-            ZStack {
-                // Soft elastic breathing halo — stays tight and calm when quiet
-                Circle()
-                    .fill(rimColor.opacity(0.08 + state.energy * 0.28))
-                    .frame(width: haloSize, height: haloSize)
-
-                // Rotating luminous aurora rim (subtle when quiet, vivid while speaking or processing)
-                Circle()
-                    .stroke(
-                        AngularGradient(
-                            colors: cancelArmed
-                                ? [palette.cancelTint, palette.cancelTint.opacity(0.25), palette.cancelTint]
-                                : [Color(hex: 0x34D399), Color(hex: 0x38BDF8), Color(hex: 0x818CF8).opacity(0.55), Color(hex: 0x34D399)],
-                            center: .center,
-                            angle: .radians(t * (processing ? 3.0 : 1.3))
-                        ),
-                        lineWidth: processing ? 2.4 : (1.2 + CGFloat(state.energy) * 1.8)
-                    )
-                    .frame(width: baseDiameter + 5 + CGFloat(state.energy) * 6, height: baseDiameter + 5 + CGFloat(state.energy) * 6)
-                    .opacity(0.35 + state.energy * 0.65)
-            }
-        }
-        .allowsHitTesting(false)
     }
 }
 

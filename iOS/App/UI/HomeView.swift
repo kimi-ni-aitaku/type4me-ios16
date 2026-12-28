@@ -550,7 +550,9 @@ private struct HistoryCardRow: View {
 struct SessionStartedView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var session: VoiceSession
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @State private var idleMeter = AudioLevelMeter()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -572,18 +574,16 @@ struct SessionStartedView: View {
             .padding(.top, 10)
 
             Spacer()
-            VStack(spacing: 18) {
-                ZStack {
-                    Circle()
-                        .fill(Ink.forestSoft)
-                        .frame(width: 110, height: 110)
-                    Circle()
-                        .fill(Ink.primary)
-                        .frame(width: 86, height: 86)
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 32, weight: .bold))
-                        .foregroundStyle(Ink.paper)
-                }
+            VStack(spacing: 20) {
+                SignatureVoiceOrb(
+                    style: SharedSettings.orbStyle,
+                    meter: idleMeter,
+                    mood: .idle,
+                    diameter: 96,
+                    isDark: colorScheme == .dark,
+                    idleSymbol: "checkmark"
+                )
+                .frame(width: 116, height: 116)
                 Text(L("后台语音引擎已就绪", "Voice Engine Armed"))
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(Ink.primary)

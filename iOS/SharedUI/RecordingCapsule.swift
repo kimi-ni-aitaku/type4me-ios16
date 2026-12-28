@@ -27,29 +27,29 @@ final class AudioLevelMeter: @unchecked Sendable {
     }
 }
 
-/// Mutable per-visualizer attack/release smoother + continuous ripple phase.
+/// Elastic attack/release envelope + smooth cloud-drift integrator.
+/// Drives 30 fps zero-bitmap SwiftUI layers with organic inertia.
 final class WaveEnvelopeState {
     var smoothed: Double = 0
     var peakTrail: Double = 0
-    var ripplePhase: Double = 0
+    var driftPhase: Double = 0
     var lastTime: TimeInterval = 0
 
-    func step(target raw: Double, now: TimeInterval) -> (energy: Double, trail: Double, ripple: Double) {
+    func step(target raw: Double, now: TimeInterval) -> (energy: Double, trail: Double, drift: Double) {
         let clamped = min(1, max(0, raw))
         let dt = lastTime > 0 ? min(0.06, max(0.001, now - lastTime)) : (1.0 / 30.0)
         lastTime = now
 
-        // Fast attack for responsive speech syllables; brisk release so silence settles calmly.
+        // Crisp syllable attack; calm weighted release back to stillness.
         let rate = clamped > smoothed ? 18.0 : 9.5
         smoothed += (clamped - smoothed) * (1.0 - exp(-rate * dt))
 
-        let trailRate = smoothed > peakTrail ? 8.0 : 4.2
+        let trailRate = smoothed > peakTrail ? 7.5 : 3.8
         peakTrail += (smoothed - peakTrail) * (1.0 - exp(-trailRate * dt))
 
-        if peakTrail > 0.10 {
-            ripplePhase += dt * (0.45 + smoothed * 1.15)
-        }
-        return (smoothed, peakTrail, ripplePhase)
+        // Clouds drift dreamily in silence, swirl noticeably faster when speaking.
+        driftPhase += dt * (0.45 + smoothed * 2.1)
+        return (smoothed, peakTrail, driftPhase)
     }
 }
 
@@ -61,13 +61,15 @@ enum RecordingCaptionPhase: Equatable {
     case error(message: String)
 }
 
-/// Zero-bitmap, GPU-composited voice-reactive living aurora & concentric ripple stage.
-///
-/// Uses pure lightweight SwiftUI vector layers instead of a full-screen `Canvas`
-/// (eliminating the ~18 MB triple-buffered Retina `MTLTexture` / `IOSurface` spike
-/// inside iOS 16's strict keyboard extension Jetsam memory budget).
-struct LivingAuroraField: View {
+/// Signature Voice Orb Renderer supporting two zero-bitmap flagship styles:
+/// 1. `.skyCloud` — ChatGPT-inspired cerulean sky & drifting sunlit pearl clouds inside a luminous sphere,
+///    built exclusively with feathered `RadialGradient` layers (ZERO `.blur()` offscreen passes, ZERO `Canvas` RAM spike!).
+/// 2. `.typelessZen` — Typeless-inspired bold matte obsidian sphere with 7 crisp high-contrast bars
+///    (resting as 7 tranquil dots when silent) and a single proportional translucent outer ring.
+struct SignatureVoiceOrb: View {
     enum Mood: Equatable {
+        case idle
+        case needsApp
         case holding
         case cancel
         case lock
@@ -75,10 +77,327 @@ struct LivingAuroraField: View {
         case processing
     }
 
+    let style: SharedSettings.OrbStyle
     let meter: AudioLevelMeter
     let mood: Mood
+    let diameter: CGFloat
     let isDark: Bool
-    var orbCenterYRatio: CGFloat = 0.50
+    var isCorrecting: Bool = false
+    var idleSymbol: String? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var env = WaveEnvelopeState()
+
+    private var isActive: Bool {
+        switch mood {
+        case .holding, .cancel, .lock, .locked, .processing: return true
+        case .idle, .needsApp: return false
+        }
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: isActive ? (1.0 / 30.0) : (1.0 / 15.0), paused: reduceMotion || (!isActive && style == .typelessZen))) { context in
+            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+            let raw: Double = {
+                if reduceMotion || !isActive { return 0 }
+                if mood == .processing { return 0.28 + 0.14 * sin(t * 3.8) }
+                return Double(meter.current)
+            }()
+            let state = reduceMotion
+                ? (energy: isActive ? 0.16 : 0, trail: isActive ? 0.16 : 0, drift: 0)
+                : env.step(target: raw, now: t)
+
+            switch style {
+            case .skyCloud:
+                skyCloudBody(t: t, energy: state.energy, trail: state.trail, drift: state.drift)
+            case .typelessZen:
+                typelessZenBody(t: t, energy: state.energy, trail: state.trail)
+            }
+        }
+    }
+
+    // MARK: - Style 1: Sky Cloud (ChatGPT Luminous Cerulean Sky & Drifting Sunlit Clouds)
+
+    private func skyCloudBody(t: TimeInterval, energy: Double, trail: Double, drift: Double) -> some View {
+        let colors = skyColors
+        let liveDiameter = diameter + (isActive ? CGFloat(energy) * 7 : 0)
+        // Single refined atmospheric halo ring — whisper-subtle when silent, blooms proportionally on speech
+        let haloExtra: CGFloat = isActive ? (10 + CGFloat(trail) * 30) : 6
+        let haloOpacity: Double = isActive ? (0.14 + trail * 0.24) : 0.10
+
+        return ZStack {
+            // Outer atmospheric sky halo (Typeless-grade single clean ring discipline)
+            if mood != .needsApp {
+                Circle()
+                    .fill(colors.halo.opacity(haloOpacity))
+                    .frame(width: liveDiameter + haloExtra, height: liveDiameter + haloExtra)
+            }
+
+            // Core spherical sky dome + feathered sunlit cloud wisps (zero .blur(), zero Canvas!)
+            ZStack {
+                if mood == .needsApp {
+                    Circle()
+                        .fill(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
+                } else {
+                    // Base cerulean-to-periwinkle diagonal sky gradient
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [colors.skyTop, colors.skyMid, colors.skyBottom],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+
+                    // Cloud Layer 1: large diagonal sunlit cumulus bank sweeping across upper-right
+                    cloudWisp(
+                        color: colors.cloudBright,
+                        opacity: 0.72 + energy * 0.20,
+                        width: liveDiameter * 1.15,
+                        height: liveDiameter * 0.78,
+                        x: CGFloat(cos(drift * 0.55)) * liveDiameter * 0.18 + liveDiameter * 0.10,
+                        y: CGFloat(sin(drift * 0.42)) * liveDiameter * 0.14 - liveDiameter * 0.12,
+                        angle: .degrees(-24 + sin(drift * 0.35) * 14)
+                    )
+
+                    // Cloud Layer 2: soft pearl-white drifting veil across lower-left
+                    cloudWisp(
+                        color: colors.cloudSoft,
+                        opacity: 0.64 + trail * 0.22,
+                        width: liveDiameter * 1.05,
+                        height: liveDiameter * 0.68,
+                        x: -CGFloat(sin(drift * 0.48 + 1.1)) * liveDiameter * 0.20 - liveDiameter * 0.08,
+                        y: CGFloat(cos(drift * 0.52 + 0.5)) * liveDiameter * 0.14 + liveDiameter * 0.16,
+                        angle: .degrees(18 + cos(drift * 0.32) * 12)
+                    )
+
+                    // Cloud Layer 3: deep cerulean pocket creating realistic sky depth contrast
+                    cloudWisp(
+                        color: colors.skyDepth,
+                        opacity: 0.45 + (1 - energy) * 0.18,
+                        width: liveDiameter * 0.88,
+                        height: liveDiameter * 0.72,
+                        x: CGFloat(sin(drift * 0.38 + 2.2)) * liveDiameter * 0.22,
+                        y: -CGFloat(cos(drift * 0.44 + 1.4)) * liveDiameter * 0.20,
+                        angle: .degrees(35)
+                    )
+
+                    // Cloud Layer 4: sunlit pearl vocal core blooming gently when speaking or processing
+                    if isActive {
+                        RadialGradient(
+                            colors: [
+                                Color.white.opacity(mood == .processing ? 0.58 : (0.16 + energy * 0.58)),
+                                Color.white.opacity(0.08 + energy * 0.16),
+                                .clear,
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: liveDiameter * (0.34 + CGFloat(energy) * 0.22)
+                        )
+                    }
+
+                    // 3D optical specular rim sheen (top-left sunlight + subtle bottom sky bounce)
+                    Circle()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.62),
+                                    Color.white.opacity(0.14),
+                                    colors.skyBottom.opacity(0.30),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.2
+                        )
+                }
+            }
+            .frame(width: liveDiameter, height: liveDiameter)
+            .clipShape(Circle())
+            .shadow(color: colors.shadow.opacity(isDark ? 0.36 : 0.22), radius: isActive ? 18 : 12, y: 5)
+
+            // Foreground emblem: crisp white mic at idle, delicate 7-bar Typeless-grade wave when active
+            if isActive {
+                sevenBarWaveform(
+                    t: t,
+                    energy: energy,
+                    processing: mood == .processing,
+                    barColor: Color.white.opacity(0.95),
+                    barWidth: 3.8,
+                    spacing: 4.8,
+                    maxHeight: liveDiameter * 0.34
+                )
+                .shadow(color: colors.skyDepth.opacity(0.32), radius: 3, y: 1)
+            } else {
+                Image(systemName: idleSymbol ?? (mood == .needsApp ? "mic" : (isCorrecting ? "pencil" : "mic.fill")))
+                    .font(.system(size: diameter * 0.31, weight: .medium))
+                    .foregroundStyle(mood == .needsApp ? (isDark ? Color.white : Color(hex: 0x111214)) : Color.white)
+                    .shadow(color: colors.skyDepth.opacity(mood == .needsApp ? 0 : 0.28), radius: 4, y: 1)
+                    .t4SymbolReplace()
+            }
+        }
+    }
+
+    private func cloudWisp(
+        color: Color,
+        opacity: Double,
+        width: CGFloat,
+        height: CGFloat,
+        x: CGFloat,
+        y: CGFloat,
+        angle: Angle
+    ) -> some View {
+        Ellipse()
+            .fill(
+                RadialGradient(
+                    stops: [
+                        .init(color: color.opacity(opacity), location: 0),
+                        .init(color: color.opacity(opacity * 0.55), location: 0.45),
+                        .init(color: color.opacity(opacity * 0.14), location: 0.78),
+                        .init(color: .clear, location: 1),
+                    ],
+                    center: .center,
+                    startRadius: 0,
+                    endRadius: max(width, height) * 0.5
+                )
+            )
+            .frame(width: width, height: height)
+            .rotationEffect(angle)
+            .offset(x: x, y: y)
+    }
+
+    private var skyColors: (skyTop: Color, skyMid: Color, skyBottom: Color, skyDepth: Color, cloudBright: Color, cloudSoft: Color, halo: Color, shadow: Color) {
+        switch mood {
+        case .cancel:
+            return (
+                Color(hex: 0xF43F5E), Color(hex: 0xFB7185), Color(hex: 0xFDA4AF),
+                Color(hex: 0xE11D48), Color(hex: 0xFFF1F2), Color(hex: 0xFFE4E6),
+                Color(hex: 0xFB7185), Color(hex: 0xE11D48)
+            )
+        case .lock:
+            return (
+                Color(hex: 0x10B981), Color(hex: 0x34D399), Color(hex: 0xA7F3D0),
+                Color(hex: 0x059669), Color(hex: 0xFFFFFF), Color(hex: 0xECFDF5),
+                Color(hex: 0x34D399), Color(hex: 0x059669)
+            )
+        default:
+            // Signature ChatGPT Cerulean Sky & Pearl Clouds
+            return isDark ? (
+                Color(hex: 0x4F83F1), Color(hex: 0x7BA9FF), Color(hex: 0xBFD7FF),
+                Color(hex: 0x3B69D8), Color(hex: 0xFFFFFF), Color(hex: 0xE5F0FF),
+                Color(hex: 0x7BA9FF), Color(hex: 0x3B69D8)
+            ) : (
+                Color(hex: 0x6CA4FF), Color(hex: 0x9BC3FF), Color(hex: 0xD2E4FF),
+                Color(hex: 0x5B8FF9), Color(hex: 0xFFFFFF), Color(hex: 0xF0F6FF),
+                Color(hex: 0x85B6FF), Color(hex: 0x6296F5)
+            )
+        }
+    }
+
+    // MARK: - Style 2: Typeless Zen (Faithful Minimalist Obsidian + 7 Crisp Bars + Single Halo)
+
+    private func typelessZenBody(t: TimeInterval, energy: Double, trail: Double) -> some View {
+        let fill: Color = {
+            switch mood {
+            case .cancel: return isDark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626)
+            case .lock: return isDark ? Color(hex: 0x34D399) : Color(hex: 0x16A34A)
+            case .needsApp: return isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
+            default: return isDark ? Color(hex: 0x1E1F24) : Color(hex: 0x0D0E10)
+            }
+        }()
+
+        // Exact Typeless restraint: zero ring when silent; single smooth proportional grey ring on speech!
+        let haloExtra: CGFloat = isActive ? (CGFloat(trail) * 42) : 0
+        let haloColor: Color = {
+            if mood == .cancel { return Color(hex: 0xEF4444).opacity(0.24) }
+            if mood == .lock { return Color(hex: 0x10B981).opacity(0.24) }
+            return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.085)
+        }()
+
+        return ZStack {
+            if isActive, haloExtra > 2 {
+                Circle()
+                    .fill(haloColor)
+                    .frame(width: diameter + haloExtra, height: diameter + haloExtra)
+            }
+
+            Circle()
+                .fill(fill)
+                .frame(width: diameter, height: diameter)
+                .overlay(
+                    Circle().strokeBorder(
+                        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.05),
+                        lineWidth: 0.75
+                    )
+                )
+                .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.14), radius: 10, y: 4)
+
+            if isActive {
+                sevenBarWaveform(
+                    t: t,
+                    energy: energy,
+                    processing: mood == .processing,
+                    barColor: .white,
+                    barWidth: 4.0,
+                    spacing: 5.0,
+                    maxHeight: diameter * 0.36
+                )
+            } else {
+                Image(systemName: idleSymbol ?? (mood == .needsApp ? "mic" : (isCorrecting ? "pencil" : "mic.fill")))
+                    .font(.system(size: diameter * 0.30, weight: .medium))
+                    .foregroundStyle(mood == .needsApp ? (isDark ? Color.white : Color(hex: 0x111214)) : Color.white)
+                    .t4SymbolReplace()
+            }
+        }
+    }
+
+    // MARK: - Typeless-Proportioned 7-Dot / 7-Bar Waveform (Tranquil Dots in Silence -> Crisp Bars on Speech)
+
+    private func sevenBarWaveform(
+        t: TimeInterval,
+        energy: Double,
+        processing: Bool,
+        barColor: Color,
+        barWidth: CGFloat,
+        spacing: CGFloat,
+        maxHeight: CGFloat
+    ) -> some View {
+        let count = 7
+        let center = Double(count - 1) / 2.0
+        return HStack(spacing: spacing) {
+            ForEach(0..<count, id: \.self) { i in
+                let norm = (Double(i) - center) / center
+                let dist = abs(norm)
+                let bell = exp(-dist * dist * 1.15)
+                let h: CGFloat = {
+                    if processing {
+                        let wave = 0.5 + 0.5 * sin(t * 5.4 - Double(i) * 0.75)
+                        return max(barWidth, barWidth + maxHeight * 0.42 * CGFloat(bell * wave))
+                    }
+                    // When quiet (energy ~ 0): rests as 7 razor-crisp still circular dots (height == barWidth)!
+                    if energy < 0.025 {
+                        return barWidth
+                    }
+                    let primary = 0.48 + 0.52 * sin(t * 10.6 - dist * 2.6 + Double(i % 3) * 0.85)
+                    let secondary = 0.50 + 0.50 * cos(t * 6.4 + norm * 2.3)
+                    let motion = 0.65 * primary + 0.35 * secondary
+                    return max(barWidth, barWidth + (maxHeight - barWidth) * CGFloat(bell * energy * motion))
+                }()
+                Capsule(style: .continuous)
+                    .fill(barColor)
+                    .frame(width: barWidth, height: h)
+            }
+        }
+        .frame(height: maxHeight)
+    }
+}
+
+/// Subtle ambient sky-mist glow behind the keyboard ONLY while `.skyCloud` is active.
+/// Pure GPU-composited `RadialGradient` (zero `Canvas`, zero `.blur()`).
+struct SkyAtmosphereBackdrop: View {
+    let meter: AudioLevelMeter
+    let mood: SignatureVoiceOrb.Mood
+    let isDark: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var env = WaveEnvelopeState()
@@ -86,114 +405,30 @@ struct LivingAuroraField: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-            let raw: Double = {
-                if reduceMotion { return 0.14 }
-                if mood == .processing { return 0.24 + 0.12 * sin(t * 3.6) }
-                return Double(meter.current)
-            }()
-            let state = reduceMotion
-                ? (energy: 0.12, trail: 0.12, ripple: 0.0)
-                : env.step(target: raw, now: t)
+            let raw = mood == .processing ? (0.24 + 0.10 * sin(t * 3.4)) : Double(meter.current)
+            let state = reduceMotion ? (energy: 0.12, trail: 0.12, drift: 0) : env.step(target: raw, now: t)
 
-            GeometryReader { geo in
-                let cx = geo.size.width * 0.5
-                let cy = geo.size.height * orbCenterYRatio
-                let colors = paletteColors
-                let alphaBoost = isDark ? (0.12 + state.trail * 0.26) : (0.14 + state.trail * 0.30)
-                let ringEnergy = mood == .processing ? 0.30 : max(0, (state.trail - 0.14) * 1.35)
-
-                ZStack {
-                    // Two softly orbiting radial aurora blooms (pure CALayer, zero bitmap spike)
-                    RadialGradient(
-                        colors: [colors.primary.opacity(alphaBoost), colors.primary.opacity(alphaBoost * 0.4), .clear],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: 150 * CGFloat(0.86 + state.trail * 0.48)
-                    )
-                    .frame(width: 320, height: 320)
-                    .position(
-                        x: cx + CGFloat(cos(t * 0.72)) * (14 + CGFloat(state.trail) * 24),
-                        y: cy + CGFloat(sin(t * 0.60)) * 10
-                    )
-
-                    RadialGradient(
-                        colors: [colors.secondary.opacity(alphaBoost * 0.88), .clear],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: 130 * CGFloat(0.84 + state.energy * 0.42)
-                    )
-                    .frame(width: 280, height: 280)
-                    .position(
-                        x: cx - CGFloat(cos(t * 0.62 + 1.2)) * (16 + CGFloat(state.trail) * 20),
-                        y: cy - CGFloat(sin(t * 0.78 + 0.6)) * 12
-                    )
-
-                    // Center vocal core glow directly behind the orb
-                    RadialGradient(
-                        colors: [colors.core.opacity(0.08 + state.energy * 0.34), .clear],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: 48 + CGFloat(state.energy) * 48
-                    )
-                    .frame(width: 210, height: 210)
-                    .position(x: cx, y: cy)
-
-                    // 3 concentric expanding acoustic ripple rings — strictly hidden in silence
-                    if !reduceMotion, ringEnergy > 0.02 {
-                        ForEach(0..<3, id: \.self) { idx in
-                            let phase = (state.ripple + Double(idx) / 3.0).truncatingRemainder(dividingBy: 1.0)
-                            let eased = 1.0 - pow(1.0 - phase, 2.2)
-                            let d = (46 + CGFloat(eased) * (60 + CGFloat(state.trail) * 30)) * 2
-                            let fade = sin(phase * .pi) * (1.0 - phase * 0.40)
-                            let opacity = min(0.38, ringEnergy * fade * (isDark ? 0.42 : 0.36))
-
-                            Circle()
-                                .stroke(colors.ring.opacity(opacity), lineWidth: CGFloat(1.8 - phase * 1.1))
-                                .frame(width: d, height: d)
-                                .position(x: cx, y: cy)
-                        }
-                    }
+            let tint: Color = {
+                switch mood {
+                case .cancel: return Color(hex: 0xFB7185)
+                case .lock: return Color(hex: 0x34D399)
+                default: return Color(hex: isDark ? 0x60A5FA : 0x7CB0FF)
                 }
-            }
+            }()
+            let alpha = isDark ? (0.10 + state.trail * 0.18) : (0.12 + state.trail * 0.20)
+
+            RadialGradient(
+                colors: [tint.opacity(alpha), tint.opacity(alpha * 0.35), .clear],
+                center: UnitPoint(x: 0.5, y: 0.48),
+                startRadius: 20,
+                endRadius: 175 + CGFloat(state.trail) * 55
+            )
         }
         .allowsHitTesting(false)
     }
-
-    private var paletteColors: (primary: Color, secondary: Color, core: Color, ring: Color) {
-        switch mood {
-        case .cancel:
-            return (
-                Color(hex: isDark ? 0xF87171 : 0xFB7185),
-                Color(hex: isDark ? 0xFB923C : 0xFCA5A5),
-                Color(hex: 0xEF4444),
-                Color(hex: isDark ? 0xFCA5A5 : 0xEF4444)
-            )
-        case .lock:
-            return (
-                Color(hex: 0x34D399),
-                Color(hex: isDark ? 0x2DD4BF : 0x5EEAD4),
-                Color(hex: 0x10B981),
-                Color(hex: isDark ? 0x6EE7B7 : 0x10B981)
-            )
-        case .locked, .processing:
-            return (
-                Color(hex: isDark ? 0x2DD4BF : 0x34D399),
-                Color(hex: 0x38BDF8),
-                Color(hex: 0x14B8A6),
-                Color(hex: isDark ? 0x5EEAD4 : 0x14B8A6)
-            )
-        case .holding:
-            return (
-                Color(hex: isDark ? 0x38BDF8 : 0x34D399),
-                Color(hex: isDark ? 0x818CF8 : 0x60A5FA),
-                Color(hex: isDark ? 0x60A5FA : 0x2DD4BF),
-                Color(hex: isDark ? 0x93C5FD : 0x14B8A6)
-            )
-        }
-    }
 }
 
-/// Zero-bitmap lightweight bar visualizer used in compact app views (e.g. `SessionStartedView`).
+/// Lightweight bar visualizer used in compact app views.
 struct InkWaveVisualizer: View {
     let meter: AudioLevelMeter
     var active: Bool
@@ -235,90 +470,6 @@ struct InkWaveVisualizer: View {
     }
 }
 
-/// Zero-bitmap vector fluid acoustic wave inside the center orb (30 fps, <0.1 MB RAM).
-struct FluidAcousticWave: View {
-    enum Style {
-        case orbBars
-        case auroraPills
-    }
-
-    let meter: AudioLevelMeter
-    let style: Style
-    var processing: Bool = false
-    var tint: Color = .white
-    var isDark: Bool = false
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var envelope = WaveEnvelopeState()
-
-    private let auroraGradient = LinearGradient(
-        colors: [Color(hex: 0x34D399), Color(hex: 0x2DD4BF), Color(hex: 0x38BDF8)],
-        startPoint: .leading,
-        endPoint: .trailing
-    )
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-            let raw = processing ? (0.26 + 0.14 * sin(t * 4.0)) : Double(meter.current)
-            let energy = reduceMotion ? 0.22 : envelope.step(target: raw, now: t).energy
-
-            if style == .orbBars {
-                orbBarsView(t: t, energy: energy)
-            } else {
-                auroraPillsView(t: t, energy: energy)
-            }
-        }
-        .allowsHitTesting(false)
-    }
-
-    private func orbBarsView(t: TimeInterval, energy: Double) -> some View {
-        let count = 9
-        let maxH: CGFloat = 32
-        let center = Double(count - 1) / 2.0
-        return HStack(spacing: 3.6) {
-            ForEach(0..<count, id: \.self) { i in
-                let norm = (Double(i) - center) / center
-                let dist = abs(norm)
-                let bell = exp(-dist * dist * 1.45)
-                let idleBreath = 0.04 + 0.03 * (0.5 + 0.5 * sin(t * 2.6 - dist * 1.8))
-                let primary = 0.50 + 0.50 * sin(t * 10.2 - dist * 2.8 + Double(i % 3) * 0.7)
-                let secondary = 0.50 + 0.50 * cos(t * 6.0 + norm * 2.4)
-                let speechWave = energy * (0.42 + 0.58 * (0.65 * primary + 0.35 * secondary))
-                let h = max(3.6, maxH * CGFloat(idleBreath + bell * speechWave * 0.94))
-                Capsule(style: .continuous)
-                    .fill(tint)
-                    .frame(width: 3.0, height: h)
-            }
-        }
-        .frame(height: maxH)
-    }
-
-    private func auroraPillsView(t: TimeInterval, energy: Double) -> some View {
-        let count = 9
-        let maxH: CGFloat = 28
-        let center = Double(count - 1) / 2.0
-        return HStack(spacing: 4.2) {
-            ForEach(0..<count, id: \.self) { i in
-                let norm = (Double(i) - center) / center
-                let dist = abs(norm)
-                let bell = 0.40 + 0.60 * exp(-dist * dist * 1.45)
-                let speed = processing ? 5.2 : 8.4
-                let phase = processing ? (t * speed - Double(i) * 0.62) : (t * speed - dist * 2.5)
-                let wave = 0.5 + 0.5 * sin(phase)
-                let amp = processing
-                    ? (0.20 + 0.42 * wave)
-                    : (0.06 + energy * (0.40 + 0.60 * wave))
-                let h = max(3.8, maxH * CGFloat(bell * amp))
-                Capsule(style: .continuous)
-                    .fill(auroraGradient)
-                    .frame(width: 3.8, height: h)
-            }
-        }
-        .frame(height: maxH)
-    }
-}
-
 /// Top feedback & fallback transcript band (used for done/error toasts, correction, and UU Remote fallback).
 struct RecordingCaption: View {
     let phase: RecordingCaptionPhase
@@ -339,7 +490,7 @@ struct RecordingCaption: View {
             } else {
                 switch phase {
                 case .recording(_, let locked):
-                    Text(locked ? L("正在倾听 · 点击中央圆钮结束", "Listening · Tap orb to finish") : L("正在倾听…", "Listening…"))
+                    Text(locked ? L("再次点击以完成", "Tap again to finish") : L("正在倾听…", "Listening…"))
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(secondaryColor)
                         .transition(.opacity)
@@ -497,8 +648,7 @@ private struct BloomingInkText: View {
             let split = text.index(text.startIndex, offsetBy: min(settledCount, text.count))
             let settled = Text(verbatim: String(text[..<split])).foregroundColor(color)
             let fresh = Text(verbatim: String(text[split...])).foregroundColor(color.opacity(0.38 + 0.62 * progress))
-            // Use `Text + Text` instead of `Text("\(settled)\(fresh)")`: iOS 16 SwiftUI's
-            // LocalizedStringKey interpolation renders the 2nd interpolated Text as literal "1"!
+            // Use `Text + Text` instead of `Text("\(settled)\(fresh)")` (iOS 16 LocalizedStringKey bug).
             settled + fresh
         }
         .t4OnChange(of: text) { old, new in
