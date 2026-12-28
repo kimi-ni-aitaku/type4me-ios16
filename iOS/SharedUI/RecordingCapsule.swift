@@ -244,7 +244,7 @@ struct RecordingCaption: View {
                 case .error(let message):
                     Label(message, systemImage: "exclamationmark.circle.fill")
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(Ink.coral)
+                        .foregroundStyle(Ink.vermilion)
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
