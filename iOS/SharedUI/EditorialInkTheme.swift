@@ -1,41 +1,49 @@
 import SwiftUI
 import UIKit
 
-/// Editorial Ink Design System — Monocle / Apple Newsroom / iA Writer craft.
+/// Airy Flagship Design System (Typeless × Apple-native minimalist clarity).
 ///
-/// Warm archival ivory paper in Light Mode (`#FAF8F4`), deep charcoal paper in
-/// Dark Mode (`#121210`), crisp `0.5pt` hairlines, New York serif display figures,
-/// forest emerald live status (`#1B6B4A`), and vermilion seal recording accent (`#C83E2B`).
+/// Pure white canvas (`#FFFFFF`) with soft mist cards (`#F4F5F7`) in Light Mode;
+/// deep OLED black (`#000000`) with charcoal mist (`#161618`) in Dark Mode.
+/// Zero heavy borders, crisp SF Pro Display typography, calm matte-black primary CTAs.
 enum Ink {
     // Surfaces
-    static let paper = Color(light: 0xFAF8F4, dark: 0x121210)
-    static let surface = Color(light: 0xFFFFFF, dark: 0x1B1A17)
-    static let surfaceMuted = Color(light: 0xF3EFE7, dark: 0x24221E)
-    static let dock = Color(light: 0x161513, dark: 0x22201C)
-    static let dockForeground = Color(light: 0xFAF8F4, dark: 0xF2EFE9)
+    static let paper = Color(light: 0xFFFFFF, dark: 0x000000)
+    static let surface = Color(light: 0xF4F5F7, dark: 0x161618)
+    static let surfaceElevated = Color(light: 0xFFFFFF, dark: 0x202024)
+    static let surfaceMuted = Color(light: 0xECEEF2, dark: 0x26262A)
+    static let dock = Color(light: 0xFFFFFF, dark: 0x1A1A1E)
+    static let dockActivePill = Color(light: 0xECEEF2, dark: 0x2C2C32)
+    static let dockForeground = Color(light: 0x111214, dark: 0xF5F5F7)
 
     // Typography & Hairlines
-    static let primary = Color(light: 0x161513, dark: 0xF2EFE9)
-    static let secondary = Color(light: 0x5E5951, dark: 0xA8A298)
-    static let tertiary = Color(light: 0x8D877C, dark: 0x767067)
-    static let hairline = Color(light: 0xE5E0D6, dark: 0x2C2A25)
-    static let hairlineStrong = Color(light: 0xD5CEC2, dark: 0x3D3A33)
+    static let primary = Color(light: 0x111214, dark: 0xF5F5F7)
+    static let secondary = Color(light: 0x5C6068, dark: 0x9C9FA6)
+    static let tertiary = Color(light: 0x8E939D, dark: 0x6E7178)
+    static let hairline = Color(light: 0xE6E8EC, dark: 0x26262A)
+    static let hairlineStrong = Color(light: 0xD4D8DF, dark: 0x38383E)
 
-    // Semantic Accents
-    static let forest = Color(light: 0x1B6B4A, dark: 0x38B27B)
-    static let forestSoft = Color(light: 0x1B6B4A, dark: 0x38B27B, lightAlpha: 0.11, darkAlpha: 0.18)
-    static let vermilion = Color(light: 0xC83E2B, dark: 0xE55D4B)
-    static let vermilionSoft = Color(light: 0xC83E2B, dark: 0xE55D4B, lightAlpha: 0.10, darkAlpha: 0.18)
-    static let amber = Color(light: 0xB5721E, dark: 0xE09D42)
-    static let amberSoft = Color(light: 0xB5721E, dark: 0xE09D42, lightAlpha: 0.12, darkAlpha: 0.18)
+    // Semantic Accents (used with extreme restraint)
+    static let forest = Color(light: 0x16A34A, dark: 0x34D399)
+    static let forestSoft = Color(light: 0x16A34A, dark: 0x34D399, lightAlpha: 0.11, darkAlpha: 0.18)
+    static let vermilion = Color(light: 0xDC2626, dark: 0xF87171)
+    static let vermilionSoft = Color(light: 0xDC2626, dark: 0xF87171, lightAlpha: 0.10, darkAlpha: 0.18)
+    static let amber = Color(light: 0xD97706, dark: 0xFBBF24)
+    static let amberSoft = Color(light: 0xD97706, dark: 0xFBBF24, lightAlpha: 0.12, darkAlpha: 0.18)
+    static let cobalt = Color(light: 0x2563EB, dark: 0x60A5FA)
+    static let cobaltSoft = Color(light: 0x2563EB, dark: 0x60A5FA, lightAlpha: 0.10, darkAlpha: 0.18)
 
     // Radii
-    static let cardRadius: CGFloat = 16
+    static let cardRadius: CGFloat = 20
     static let keyRadius: CGFloat = 10
 
-    // Typography Helpers
-    static func serif(_ size: CGFloat, weight: Font.Weight = .semibold) -> Font {
-        .system(size: size, weight: weight, design: .serif)
+    // Typography Helpers (Crisp Apple SF Pro Display / PingFang SC)
+    static func display(_ size: CGFloat, weight: Font.Weight = .bold) -> Font {
+        .system(size: size, weight: weight, design: .default)
+    }
+
+    static func serif(_ size: CGFloat, weight: Font.Weight = .bold) -> Font {
+        .system(size: size, weight: weight, design: .default)
     }
 
     static func mono(_ size: CGFloat, weight: Font.Weight = .medium) -> Font {
@@ -43,9 +51,8 @@ enum Ink {
     }
 }
 
-// MARK: - Editorial Components
+// MARK: - Core Surface & Button Primitives
 
-/// Crisp 0.5pt architectural hairline divider.
 struct Hairline: View {
     var color: Color = Ink.hairline
 
@@ -56,7 +63,7 @@ struct Hairline: View {
     }
 }
 
-/// Editorial paper card with subtle 0.75pt archival hairline border.
+/// Airy borderless soft-mist card matching flagship iOS productivity apps.
 struct EditorialCardModifier: ViewModifier {
     var padding: CGFloat = 16
     var fill: Color = Ink.surface
@@ -67,7 +74,6 @@ struct EditorialCardModifier: ViewModifier {
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(fill, in: shape)
-            .overlay(shape.strokeBorder(Ink.hairline, lineWidth: 0.75))
     }
 }
 
@@ -76,7 +82,6 @@ extension View {
         modifier(EditorialCardModifier(padding: padding, fill: fill))
     }
 
-    /// Standard Editorial Ink page canvas for pushed Settings/subpages.
     func editorialPage(title: String) -> some View {
         self
             .scrollContentBackground(.hidden)
@@ -86,7 +91,6 @@ extension View {
     }
 }
 
-/// Full-width primary ink CTA capsule.
 struct PrimaryInkButtonStyle: ButtonStyle {
     var accent: Color = Ink.primary
     var foreground: Color = Ink.paper
@@ -95,30 +99,27 @@ struct PrimaryInkButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(foreground)
-            .frame(maxWidth: .infinity, minHeight: 50)
+            .frame(maxWidth: .infinity, minHeight: 52)
             .background(accent, in: Capsule())
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .opacity(configuration.isPressed ? 0.9 : 1)
             .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
-/// Full-width secondary archival paper CTA capsule with hairline border.
 struct SecondaryPaperButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 15, weight: .medium))
+            .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(Ink.primary)
-            .frame(maxWidth: .infinity, minHeight: 46)
+            .frame(maxWidth: .infinity, minHeight: 48)
             .background(Ink.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(Ink.hairlineStrong, lineWidth: 0.75))
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)
             .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
-/// Subtle uppercase editorial section header with optional trailing control.
 struct EditorialSectionHeader<Trailing: View>: View {
     let title: String
     var detail: String?
@@ -128,21 +129,19 @@ struct EditorialSectionHeader<Trailing: View>: View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Ink.tertiary)
-                    .tracking(0.6)
-                    .textCase(.uppercase)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Ink.secondary)
                 if let detail {
                     Text(detail)
                         .font(.system(size: 12))
-                        .foregroundStyle(Ink.secondary)
+                        .foregroundStyle(Ink.tertiary)
                 }
             }
             Spacer(minLength: 8)
             trailing
         }
         .padding(.horizontal, 4)
-        .padding(.top, 8)
+        .padding(.top, 6)
     }
 }
 
@@ -152,27 +151,21 @@ extension EditorialSectionHeader where Trailing == EmptyView {
     }
 }
 
-/// Unified icon badge used across Settings, Modes, Vocabulary, and Onboarding.
 struct T4IconBadge: View {
     let symbol: String
     var tint: Color = Ink.primary
-    var background: Color = Ink.surfaceMuted
+    var background: Color = Ink.surfaceElevated
     var size: CGFloat = 34
 
     var body: some View {
         Image(systemName: symbol)
-            .font(.system(size: size * 0.44, weight: .medium))
+            .font(.system(size: size * 0.45, weight: .medium))
             .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(background, in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .strokeBorder(Ink.hairline, lineWidth: 0.5)
-            )
+            .background(background, in: RoundedRectangle(cornerRadius: size * 0.30, style: .continuous))
     }
 }
 
-/// Compact inline editorial pill badge (e.g. "内置", "豆包 2.0").
 struct T4Badge: View {
     let text: String
     var tint: Color = Ink.secondary
@@ -180,10 +173,10 @@ struct T4Badge: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
             .background(fill, in: Capsule())
     }
 }

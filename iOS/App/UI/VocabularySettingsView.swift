@@ -1,18 +1,18 @@
 import SwiftUI
 import Type4MeTransferCore
 
-/// Unified Editorial Vocabulary Studio: Hotwords + Snippets in one calm workspace.
-/// Accessible both from the bottom floating dock and directly from Settings routes.
+/// Typeless-inspired Dictionary ("词典"): airy segmented filter pill,
+/// inline search, clean cards, and a floating matte-black `+` FAB.
 struct VocabularyStudioView: View {
     enum Tab: Int { case hotwords, snippets }
 
     @ObservedObject private var store = VocabularyStore.shared
     @State var selectedTab: Tab = .hotwords
-    @State private var draftWord = ""
-    @State private var notice: String?
+    @State private var query = ""
+    @State private var showsSearch = false
+    @State private var showsAddHotword = false
     @State private var showsBulkAdd = false
     @State private var editingSnippet: SnippetDraft?
-    @FocusState private var wordFieldFocused: Bool
 
     var embeddedInNavigation: Bool = false
 
@@ -23,261 +23,329 @@ struct VocabularyStudioView: View {
         var replacement: String
     }
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if !embeddedInNavigation {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(L("词库", "Vocabulary"))
-                            .font(Ink.serif(28, weight: .bold))
-                            .foregroundStyle(Ink.primary)
-                        Spacer()
-                        Text(L("\(store.hotwords.count) 热词 · \(store.snippets.count) 替换", "\(store.hotwords.count) hotwords · \(store.snippets.count) snippets"))
-                            .font(Ink.mono(11.5))
-                            .foregroundStyle(Ink.tertiary)
-                    }
-                    .padding(.top, 8)
-                }
+    private var filteredHotwords: [String] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return store.hotwords }
+        return store.hotwords.filter { $0.localizedCaseInsensitiveContains(q) }
+    }
 
-                segmentedBar
-
-                if selectedTab == .hotwords {
-                    hotwordsPane
-                } else {
-                    snippetsPane
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, embeddedInNavigation ? 12 : 4)
-            .padding(.bottom, embeddedInNavigation ? 32 : 96)
+    private var filteredSnippets: [VocabularyStore.Snippet] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return store.snippets }
+        return store.snippets.filter {
+            $0.trigger.localizedCaseInsensitiveContains(q) || $0.replacement.localizedCaseInsensitiveContains(q)
         }
-        .scrollIndicators(.hidden)
-        .scrollDismissesKeyboard(.immediately)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !embeddedInNavigation {
+                        HStack(alignment: .center) {
+                            Text(L("词典", "Dictionary"))
+                                .font(.system(size: 32, weight: .bold))
+                                .foregroundStyle(Ink.primary)
+                            Spacer()
+                            Button {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    showsSearch.toggle()
+                                    if !showsSearch { query = "" }
+                                }
+                            } label: {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundStyle(Ink.primary)
+                                    .frame(width: 38, height: 38)
+                            }
+                            .buttonStyle(.plain)
+
+                            Menu {
+                                Button { showsAddHotword = true } label: {
+                                    Label(L("添加单个热词", "Add Hotword"), systemImage: "plus")
+                                }
+                                Button { showsBulkAdd = true } label: {
+                                    Label(L("批量粘贴热词", "Bulk Paste Hotwords"), systemImage: "list.clipboard")
+                                }
+                                Button {
+                                    selectedTab = .snippets
+                                    editingSnippet = SnippetDraft(originalTrigger: nil, trigger: "", replacement: "")
+                                } label: {
+                                    Label(L("新建片段替换", "New Snippet Rule"), systemImage: "arrow.left.arrow.right")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundStyle(Ink.primary)
+                                    .frame(width: 34, height: 38)
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+
+                    segmentedPill
+
+                    if showsSearch {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(Ink.tertiary)
+                            TextField(L("搜索热词或替换规则", "Search dictionary"), text: $query)
+                                .textFieldStyle(.plain)
+                            if !query.isEmpty {
+                                Button { query = "" } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundStyle(Ink.tertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(height: 40)
+                        .background(Ink.surface, in: Capsule())
+                    }
+
+                    if selectedTab == .hotwords {
+                        hotwordsList
+                    } else {
+                        snippetsList
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, embeddedInNavigation ? 12 : 0)
+                .padding(.bottom, embeddedInNavigation ? 88 : 148)
+            }
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.immediately)
+
+            // Floating matte-black `+` FAB matching Typeless Dictionary
+            Button {
+                if selectedTab == .hotwords {
+                    showsAddHotword = true
+                } else {
+                    editingSnippet = SnippetDraft(originalTrigger: nil, trigger: "", replacement: "")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(Ink.paper)
+                    .frame(width: 54, height: 54)
+                    .background(Ink.primary, in: Circle())
+                    .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 20)
+            .padding(.bottom, embeddedInNavigation ? 20 : 80)
+            .accessibilityLabel(selectedTab == .hotwords ? L("添加热词", "Add hotword") : L("新建片段替换", "New snippet"))
+        }
         .background(Ink.paper.ignoresSafeArea())
         .toolbar(embeddedInNavigation ? .visible : .hidden, for: .navigationBar)
         .navigationTitle(embeddedInNavigation ? (selectedTab == .hotwords ? L("热词", "Hotwords") : L("片段替换", "Snippets")) : "")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showsAddHotword) {
+            NavigationStack { HotwordAddSheet(onOpenBulk: {
+                showsAddHotword = false
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    showsBulkAdd = true
+                }
+            }) }
+            .presentationDetents([.medium])
+        }
         .sheet(isPresented: $showsBulkAdd) {
             NavigationStack { HotwordBulkAddView() }
         }
         .sheet(item: $editingSnippet) { draft in
-            NavigationStack {
-                SnippetEditorView(draft: draft)
-            }
-            .presentationDetents([.medium])
+            NavigationStack { SnippetEditorView(draft: draft) }
+                .presentationDetents([.medium])
         }
     }
 
-    private var segmentedBar: some View {
+    private var segmentedPill: some View {
         HStack(spacing: 4) {
-            segButton(.hotwords, title: L("热词 (\(store.hotwords.count))", "Hotwords (\(store.hotwords.count))"))
-            segButton(.snippets, title: L("片段替换 (\(store.snippets.count))", "Snippets (\(store.snippets.count))"))
+            pillButton(.hotwords, symbol: "sparkles", tint: Ink.forest, title: L("热词 \(store.hotwords.count)", "Hotwords \(store.hotwords.count)"))
+            pillButton(.snippets, symbol: "arrow.left.arrow.right", tint: Ink.cobalt, title: L("片段替换 \(store.snippets.count)", "Snippets \(store.snippets.count)"))
         }
         .padding(4)
-        .background(Ink.surfaceMuted, in: Capsule())
-        .overlay(Capsule().strokeBorder(Ink.hairline, lineWidth: 0.5))
+        .background(Ink.surface, in: Capsule())
     }
 
-    private func segButton(_ tab: Tab, title: String) -> some View {
+    private func pillButton(_ tab: Tab, symbol: String, tint: Color, title: String) -> some View {
         let active = selectedTab == tab
         return Button {
             withAnimation(.easeOut(duration: 0.16)) { selectedTab = tab }
         } label: {
-            Text(title)
-                .font(.system(size: 13.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? Ink.primary : Ink.secondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: 34)
-                .background(active ? Ink.surface : Color.clear, in: Capsule())
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(active ? tint : Ink.tertiary)
+                Text(title)
+                    .font(.system(size: 13.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? Ink.primary : Ink.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 34)
+            .background(active ? Ink.surfaceElevated : Color.clear, in: Capsule())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Hotwords
-
-    private var hotwordsPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    TextField(L("输入专有名词、人名或英文词…", "Add name, term or jargon…"), text: $draftWord)
-                        .font(.system(size: 15))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.done)
-                        .focused($wordFieldFocused)
-                        .onSubmit(addWord)
-                    Button(action: addWord) {
-                        Text(L("添加", "Add"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(canAddWord ? Ink.paper : Ink.tertiary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 30)
-                            .background(canAddWord ? Ink.primary : Ink.surfaceMuted, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canAddWord)
-                }
-                Hairline()
-                Button {
-                    wordFieldFocused = false
-                    showsBulkAdd = true
-                } label: {
-                    HStack(spacing: 10) {
-                        T4IconBadge(symbol: "list.clipboard", size: 30)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(L("批量粘贴热词", "Bulk Paste Hotwords"))
-                                .font(.system(size: 14.5, weight: .medium))
-                                .foregroundStyle(Ink.primary)
-                            Text(L("每行一个，自动去重", "One per line, auto-deduplicated"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(Ink.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Ink.tertiary)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-            .editorialCard(padding: 14)
-
-            if let notice {
-                Text(notice)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Ink.vermilion)
-                    .padding(.horizontal, 4)
-            }
-
-            if store.hotwords.isEmpty {
-                emptyBlock(
-                    title: L("还没有热词", "No hotwords yet"),
-                    detail: L("加入豆包或英文术语（如 Gemini、何意味、Codex）可显著提高语音命中率。", "Add domain names and technical terms to improve ASR accuracy.")
-                )
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(store.hotwords.enumerated()), id: \.element) { idx, word in
-                        if idx > 0 { Hairline() }
-                        HStack {
-                            Text(word)
-                                .font(.system(size: 15))
-                                .foregroundStyle(Ink.primary)
-                            Spacer()
-                            Button {
-                                withAnimation(.easeOut(duration: 0.18)) { store.deleteHotword(word) }
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Ink.tertiary)
-                                    .frame(width: 30, height: 30)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L("删除 \(word)", "Delete \(word)"))
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                    }
-                }
-                .editorialCard(padding: 0)
-            }
-        }
-        .t4OnChange(of: draftWord) { _, _ in notice = nil }
-    }
-
-    private var canAddWord: Bool {
-        !draftWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func addWord() {
-        guard canAddWord else { return }
-        if store.addHotword(draftWord) {
-            draftWord = ""
-            wordFieldFocused = true
+    @ViewBuilder
+    private var hotwordsList: some View {
+        if filteredHotwords.isEmpty {
+            emptyState(
+                title: query.isEmpty ? L("尚无热词", "No Hotwords Yet") : L("没有匹配的热词", "No Matches"),
+                detail: L("Type4Me 会把这些专有名词优先交给语音模型识别，点右下角「+」即可添加。", "Add names, products and terms so speech recognition gets them right.")
+            )
         } else {
-            notice = L("这个热词已经在列表里了。", "Already in hotwords.")
-        }
-    }
-
-    // MARK: - Snippets
-
-    private var snippetsPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Button {
-                editingSnippet = SnippetDraft(originalTrigger: nil, trigger: "", replacement: "")
-            } label: {
-                Label(L("新建片段替换规则", "New Snippet Rule"), systemImage: "plus")
-            }
-            .buttonStyle(PrimaryInkButtonStyle())
-
-            if store.snippets.isEmpty {
-                emptyBlock(
-                    title: L("还没有片段替换", "No snippets yet"),
-                    detail: L("把常听错的音译词自动替换成正确写法（如 接麦奶 → Gemini）。", "Automatically rewrite misheard triggers before LLM polishing.")
-                )
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(store.snippets.enumerated()), id: \.element.trigger) { idx, snippet in
-                        if idx > 0 { Hairline() }
-                        HStack(spacing: 12) {
-                            Button {
-                                editingSnippet = SnippetDraft(
-                                    originalTrigger: snippet.trigger,
-                                    trigger: snippet.trigger,
-                                    replacement: snippet.replacement
-                                )
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(snippet.trigger)
-                                        .font(.system(size: 14.5, weight: .medium))
-                                        .foregroundStyle(Ink.secondary)
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(Ink.tertiary)
-                                    Text(snippet.replacement)
-                                        .font(.system(size: 14.5, weight: .semibold))
-                                        .foregroundStyle(Ink.primary)
-                                        .lineLimit(2)
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    store.deleteSnippet(trigger: snippet.trigger)
-                                }
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(Ink.tertiary)
-                                    .frame(width: 30, height: 30)
-                            }
-                            .buttonStyle(.plain)
+            LazyVStack(spacing: 0) {
+                ForEach(Array(filteredHotwords.enumerated()), id: \.element) { idx, word in
+                    if idx > 0 { Hairline() }
+                    HStack {
+                        Text(word)
+                            .font(.system(size: 15.5, weight: .medium))
+                            .foregroundStyle(Ink.primary)
+                        Spacer()
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) { store.deleteHotword(word) }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Ink.tertiary)
+                                .frame(width: 30, height: 30)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        .buttonStyle(.plain)
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
-                .editorialCard(padding: 0)
             }
+            .editorialCard(padding: 0)
         }
     }
 
-    private func emptyBlock(title: String, detail: String) -> some View {
-        VStack(spacing: 6) {
+    @ViewBuilder
+    private var snippetsList: some View {
+        if filteredSnippets.isEmpty {
+            emptyState(
+                title: query.isEmpty ? L("尚无片段替换", "No Snippets Yet") : L("没有匹配的规则", "No Matches"),
+                detail: L("把常被听错的词自动改写（如 接麦奶 → Gemini），点右下角「+」新建规则。", "Automatically rewrite misheard words before polishing.")
+            )
+        } else {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(filteredSnippets.enumerated()), id: \.element.trigger) { idx, snippet in
+                    if idx > 0 { Hairline() }
+                    HStack(spacing: 12) {
+                        Button {
+                            editingSnippet = SnippetDraft(
+                                originalTrigger: snippet.trigger,
+                                trigger: snippet.trigger,
+                                replacement: snippet.replacement
+                            )
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(snippet.trigger)
+                                    .font(.system(size: 14.5))
+                                    .foregroundStyle(Ink.secondary)
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Ink.tertiary)
+                                Text(snippet.replacement)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(Ink.primary)
+                                    .lineLimit(2)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                store.deleteSnippet(trigger: snippet.trigger)
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Ink.tertiary)
+                                .frame(width: 30, height: 30)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                }
+            }
+            .editorialCard(padding: 0)
+        }
+    }
+
+    private func emptyState(title: String, detail: String) -> some View {
+        VStack(spacing: 8) {
             Text(title)
-                .font(Ink.serif(17, weight: .semibold))
+                .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(Ink.primary)
             Text(detail)
-                .font(.system(size: 13))
+                .font(.system(size: 14))
                 .foregroundStyle(Ink.secondary)
                 .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .padding(.horizontal, 16)
-        .editorialCard()
+        .padding(.vertical, 64)
+    }
+}
+
+private struct HotwordAddSheet: View {
+    @ObservedObject private var store = VocabularyStore.shared
+    @Environment(\.dismiss) private var dismiss
+    let onOpenBulk: () -> Void
+
+    @State private var draft = ""
+    @State private var duplicate = false
+
+    private var canAdd: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            TextField(L("输入专有名词、人名或英文术语…", "Enter name, product or term…"), text: $draft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .onSubmit(addNow)
+                .padding(14)
+                .background(Ink.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            if duplicate {
+                Text(L("这个热词已经在词典里了。", "Already in your dictionary."))
+                    .font(.system(size: 13))
+                    .foregroundStyle(Ink.vermilion)
+            }
+
+            Button(L("添加热词", "Add Hotword"), action: addNow)
+                .buttonStyle(PrimaryInkButtonStyle(
+                    accent: canAdd ? Ink.primary : Ink.surfaceMuted,
+                    foreground: canAdd ? Ink.paper : Ink.tertiary
+                ))
+                .disabled(!canAdd)
+
+            Button(L("需要一次粘贴多个？点此批量添加", "Paste multiple lines at once"), action: onOpenBulk)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(Ink.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 4)
+            Spacer()
+        }
+        .padding(20)
+        .background(Ink.paper.ignoresSafeArea())
+        .navigationTitle(L("添加热词", "Add Hotword"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button(L("取消", "Cancel")) { dismiss() } }
+        }
+        .t4OnChange(of: draft) { _, _ in duplicate = false }
+    }
+
+    private func addNow() {
+        guard canAdd else { return }
+        if store.addHotword(draft) { dismiss() } else { duplicate = true }
     }
 }
 
@@ -287,40 +355,32 @@ private struct HotwordBulkAddView: View {
     @State private var text = ""
     @State private var addedCount: Int?
 
-    private var lines: [String] {
-        text.components(separatedBy: .newlines)
-    }
+    private var lines: [String] { text.components(separatedBy: .newlines) }
 
     var body: some View {
         let previewCount = addedCount ?? store.newHotwords(in: lines).count
         VStack(alignment: .leading, spacing: 10) {
-            Text(L("每行一个热词，自动忽略空行与重复项", "One hotword per line; blanks and duplicates are ignored"))
+            Text(L("每行一个热词，自动去重", "One hotword per line; duplicates are skipped"))
                 .font(.system(size: 13))
                 .foregroundStyle(Ink.secondary)
             TextEditor(text: $text)
                 .font(.system(size: 15))
                 .scrollContentBackground(.hidden)
                 .padding(12)
-                .background(Ink.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.hairline, lineWidth: 0.75))
-            Text(previewCount > 0
-                ? L("将新增 \(previewCount) 个热词", "Will add \(previewCount) hotwords")
-                : L("输入或粘贴热词后点击右上角添加", "Paste or type hotwords to add"))
+                .background(Ink.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            Text(previewCount > 0 ? L("将新增 \(previewCount) 个热词", "Will add \(previewCount) hotwords") : L("粘贴后点击右上角添加", "Paste words then tap Add"))
                 .font(.system(size: 12.5))
                 .foregroundStyle(previewCount > 0 ? Ink.forest : Ink.tertiary)
         }
-        .padding(16)
+        .padding(18)
         .background(Ink.paper.ignoresSafeArea())
-        .navigationTitle(L("批量添加热词", "Bulk Add Hotwords"))
+        .navigationTitle(L("批量添加热词", "Bulk Add"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button(L("取消", "Cancel")) { dismiss() }
-            }
+            ToolbarItem(placement: .cancellationAction) { Button(L("取消", "Cancel")) { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button(L("添加", "Add")) {
-                    let n = store.addHotwords(lines)
-                    addedCount = n
+                    addedCount = store.addHotwords(lines)
                     dismiss()
                 }
                 .disabled(previewCount == 0)
@@ -352,7 +412,6 @@ private struct SnippetEditorView: View {
                     .autocorrectionDisabled()
                     .padding(12)
                     .background(Ink.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Ink.hairline, lineWidth: 0.75))
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -363,11 +422,10 @@ private struct SnippetEditorView: View {
                     .lineLimit(2...5)
                     .padding(12)
                     .background(Ink.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Ink.hairline, lineWidth: 0.75))
             }
 
             if clash {
-                Text(L("已经存在相同触发词的规则。", "A snippet with this trigger already exists."))
+                Text(L("已经存在相同触发词的规则。", "A rule with this trigger already exists."))
                     .font(.system(size: 12.5))
                     .foregroundStyle(Ink.vermilion)
             }
@@ -378,9 +436,7 @@ private struct SnippetEditorView: View {
         .navigationTitle(draft.originalTrigger == nil ? L("新建片段替换", "New Snippet") : L("编辑片段替换", "Edit Snippet"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button(L("取消", "Cancel")) { dismiss() }
-            }
+            ToolbarItem(placement: .cancellationAction) { Button(L("取消", "Cancel")) { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button(L("保存", "Save")) {
                     let ok = store.saveSnippet(

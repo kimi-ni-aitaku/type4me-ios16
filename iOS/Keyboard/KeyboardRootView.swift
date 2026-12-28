@@ -1,25 +1,31 @@
 import SwiftUI
 import UIKit
 
-/// Native-harmonized Editorial Ink keyboard palette.
-/// Root backdrop stays `Color.clear` so iOS 16's native keyboard plate flows
-/// seamlessly into the bottom Globe bar with zero color seam.
+/// Native-harmonized Zen Acoustic keyboard palette (Typeless-grade restraint).
+/// Root backdrop is strictly `Color.clear` so iOS 16's native keyboard plate
+/// blends seamlessly into the bottom Globe bar with zero color seam.
 struct KBPalette {
     let isDark: Bool
 
-    var key: Color { isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.92) }
+    var key: Color { isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.94) }
     var menuSurface: Color { isDark ? Color(hex: 0x2C2C2E) : Color(hex: 0xFFFFFF) }
     var functionKey: Color { isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08) }
-    var ghostCircle: Color { isDark ? Color.white.opacity(0.10) : Color.white.opacity(0.65) }
-    var ink: Color { isDark ? Color(hex: 0xF5F4F0) : Color(hex: 0x161513) }
-    var secondary: Color { isDark ? Color.white.opacity(0.64) : Color.black.opacity(0.52) }
-    var hairline: Color { isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08) }
-    var hairlineStrong: Color { isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.14) }
-    var keyShadow: Color { isDark ? Color.black.opacity(0.38) : Color.black.opacity(0.14) }
-    var pillFill: Color { isDark ? Color(hex: 0xF5F4F0) : Color(hex: 0x161513) }
-    var pillForeground: Color { isDark ? Color(hex: 0x161513) : Color(hex: 0xFAF8F4) }
-    var lockTint: Color { isDark ? Color(hex: 0x38B27B) : Color(hex: 0x1B6B4A) }
-    var cancelTint: Color { isDark ? Color(hex: 0xE55D4B) : Color(hex: 0xC83E2B) }
+    var ghostCircle: Color { isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06) }
+    var ink: Color { isDark ? Color(hex: 0xF5F5F7) : Color(hex: 0x111214) }
+    var secondary: Color { isDark ? Color.white.opacity(0.62) : Color.black.opacity(0.50) }
+    var hairline: Color { isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.07) }
+    var hairlineStrong: Color { isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.13) }
+    var keyShadow: Color { isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.14) }
+
+    /// Signature Typeless matte-black orb (light) / elevated obsidian orb (dark).
+    var orbFill: Color { isDark ? Color(hex: 0x222226) : Color(hex: 0x111214) }
+    var orbRing: Color { isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.09) }
+    var orbIcon: Color { .white }
+
+    var pillFill: Color { isDark ? Color(hex: 0xF5F5F7) : Color(hex: 0x111214) }
+    var pillForeground: Color { isDark ? Color(hex: 0x111214) : Color(hex: 0xFFFFFF) }
+    var lockTint: Color { isDark ? Color(hex: 0x34D399) : Color(hex: 0x16A34A) }
+    var cancelTint: Color { isDark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626) }
 
     init(scheme: ColorScheme, appearance: UIKeyboardAppearance) {
         switch appearance {
@@ -39,24 +45,32 @@ struct KeyboardRootView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if model.hasFullAccess {
-                topBar
-                    .frame(height: captionPhase != nil ? (model.isCompactHeight ? 48 : 58) : (model.isCompactHeight ? 42 : 48))
-                micStage
-                    .frame(maxHeight: .infinity)
-            } else {
-                fullAccessNotice
-                    .frame(maxHeight: .infinity)
+        ZStack {
+            VStack(spacing: 0) {
+                if model.hasFullAccess {
+                    topBar
+                        .frame(height: captionPhase != nil ? (model.isCompactHeight ? 48 : 58) : (model.isCompactHeight ? 42 : 48))
+                    micStage
+                        .frame(maxHeight: .infinity)
+                } else {
+                    fullAccessNotice
+                        .frame(maxHeight: .infinity)
+                }
+
+                bottomRow
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                    .opacity(model.phase == .idle ? 1 : 0)
+                    .allowsHitTesting(model.phase == .idle)
+                    .animation(.easeInOut(duration: 0.18), value: model.phase == .idle)
             }
 
-            bottomRow
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
-                .opacity(model.phase == .idle ? 1 : 0)
-                .allowsHitTesting(model.phase == .idle)
-                .animation(.easeInOut(duration: 0.18), value: model.phase == .idle)
+            if model.showsTranslatePicker && model.phase == .idle {
+                TranslateLanguageOverlay(model: model, palette: palette)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
         }
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: model.showsTranslatePicker)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
         .id(model.language)
@@ -81,7 +95,6 @@ struct KeyboardRootView: View {
                 .padding(.horizontal, 14)
                 .frame(height: 30)
                 .background(palette.ghostCircle, in: Capsule())
-                .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
                 .transition(.opacity)
         } else if model.correction == .none, let text = model.clipboardSuggestion {
             clipboardBar(text)
@@ -97,12 +110,17 @@ struct KeyboardRootView: View {
                     CorrectionChip(model: model, palette: palette)
                 }
                 Button { model.openSettings() } label: {
-                    Text("4!")
-                        .font(Ink.serif(14, weight: .bold))
-                        .foregroundStyle(palette.ink)
-                        .frame(width: 38, height: 38)
-                        .background(palette.ghostCircle, in: Circle())
-                        .overlay(Circle().strokeBorder(palette.hairline, lineWidth: 0.5))
+                    ZStack {
+                        Image("MarkGlyph")
+                            .resizable()
+                            .renderingMode(.template)
+                            .foregroundStyle(palette.ink)
+                        Image("MarkDot")
+                            .resizable()
+                    }
+                    .frame(width: 21, height: 21)
+                    .frame(width: 38, height: 38)
+                    .background(palette.ghostCircle, in: Circle())
                 }
                 .buttonStyle(KeyPressStyle(feedback: .modifier))
                 .accessibilityLabel(L("打开 Type4Me 设置", "Open Type4Me Settings"))
@@ -146,6 +164,9 @@ struct KeyboardRootView: View {
     private var captionPhase: RecordingCaptionPhase? {
         switch model.phase {
         case .recording(let locked):
+            if model.liveText.isEmpty && model.mode.kind == .agentMode {
+                return .recording(text: L("描述要写的内容…", "Describe what to write…"), locked: locked)
+            }
             return .recording(text: model.liveText, locked: locked)
         case .processing:
             return .processing(text: model.liveText, label: model.processingLabel)
@@ -159,14 +180,14 @@ struct KeyboardRootView: View {
         }
     }
 
-    // MARK: - Centered Circular Mic Stage
+    // MARK: - Centered Zen Acoustic Stage
 
     private var micStage: some View {
         VStack(spacing: model.isCompactHeight ? 4 : 6) {
             HStack(alignment: .center) {
                 leadingSideControl
                 Spacer()
-                EditorialCircularMicButton(model: model, palette: palette)
+                ZenAcousticMicButton(model: model, palette: palette)
                 Spacer()
                 trailingSideControl
             }
@@ -238,7 +259,7 @@ struct KeyboardRootView: View {
     private var micCaption: String {
         switch model.phase {
         case .recording(locked: true):
-            return L("已锁定 · 点圆钮或右侧完成", "Locked · Tap orb or Done")
+            return L("再次点击以完成", "Tap again to finish")
         case .recording:
             switch model.holdZone {
             case .cancel: return L("松手取消", "Release to cancel")
@@ -256,10 +277,13 @@ struct KeyboardRootView: View {
                 switch model.correction {
                 case .armed: return L("按住说出正确内容", "Hold and speak correction")
                 case .corrected: return L("还不对？按住再说一次", "Hold again to retry")
-                case .none: return L("按住说话 · 轻点锁定", "Hold to talk · Tap to lock")
+                case .none:
+                    return model.mode.kind == .translation
+                        ? L("按住口述 · 再点「翻译」切语种", "Hold to translate · Tap mode to switch language")
+                        : L("按住说话 · 轻点锁定", "Hold to talk · Tap to lock")
                 }
             case .checking: return L("正在连接 Type4Me…", "Connecting to Type4Me…")
-            case .needsApp: return L("点一下打开 Type4Me 开启会话", "Tap to open Type4Me")
+            case .needsApp: return L("点一下开启后台语音会话", "Tap to arm Type4Me")
             }
         }
     }
@@ -285,7 +309,7 @@ struct KeyboardRootView: View {
     private var fullAccessNotice: some View {
         VStack(spacing: 6) {
             Text(L("需要开启「允许完全访问」", "Enable “Allow Full Access”"))
-                .font(Ink.serif(16, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(palette.ink)
             Text(L(
                 "设置 › 通用 › 键盘 › 键盘 › Type4Me › 允许完全访问\n仅用于与 Type4Me App 通信，绝不记录普通键入。",
@@ -299,11 +323,9 @@ struct KeyboardRootView: View {
     }
 }
 
-// MARK: - Editorial Circular Mic Button & Components
+// MARK: - Typeless-Grade Matte-Black Zen Circular Mic Button
 
-/// Classic 82pt tactile circular mic button with live zero-Metal acoustic ripples
-/// driven directly from `SharedTelemetryBus` (`mmap`) and race-free gesture handling.
-private struct EditorialCircularMicButton: View {
+private struct ZenAcousticMicButton: View {
     @ObservedObject var model: KeyboardModel
     let palette: KBPalette
 
@@ -317,40 +339,37 @@ private struct EditorialCircularMicButton: View {
     private static let maxShift: CGFloat = 16
     private static let tapLockWindow: TimeInterval = 0.28
 
-    private var diameter: CGFloat { model.isCompactHeight ? 62 : 80 }
+    private var baseDiameter: CGFloat { model.isCompactHeight ? 66 : 86 }
+    private var diameter: CGFloat { isRecording ? baseDiameter + 6 : baseDiameter }
 
     private var isRecording: Bool {
         if case .recording = model.phase { return true }
         return false
     }
 
-    private var isLocked: Bool { model.phase == .recording(locked: true) }
     private var isProcessing: Bool { model.phase == .processing }
     private var isNeedsApp: Bool { model.phase == .idle && model.liveness == .needsApp }
 
     private var fillColor: Color {
-        if isRecording { return palette.cancelTint }
-        if isProcessing { return palette.pillFill }
+        if model.holdZone == .cancel { return palette.cancelTint }
         if isNeedsApp { return palette.ghostCircle }
-        return palette.pillFill
-    }
-
-    private var iconColor: Color {
-        if isRecording { return .white }
-        if isNeedsApp { return palette.ink }
-        return palette.pillForeground
+        return palette.orbFill
     }
 
     var body: some View {
         ZStack {
-            // Soft live acoustic ripple rings during recording / processing (zero Metal).
+            // Soft outer halo ring (always calm matte grey/translucent like Typeless)
             if (isRecording || isProcessing) && !reduceMotion {
-                AcousticRippleRings(
+                CalmAcousticHalo(
                     meter: model.meter,
-                    color: isRecording ? palette.cancelTint : palette.ink,
+                    color: model.holdZone == .cancel ? palette.cancelTint : palette.orbRing,
                     processing: isProcessing,
                     baseDiameter: diameter
                 )
+            } else if !isNeedsApp {
+                Circle()
+                    .stroke(palette.orbRing, lineWidth: 5)
+                    .frame(width: diameter + 6, height: diameter + 6)
             }
 
             Circle()
@@ -358,51 +377,32 @@ private struct EditorialCircularMicButton: View {
                 .frame(width: diameter, height: diameter)
                 .overlay(
                     Circle().strokeBorder(
-                        isNeedsApp ? palette.hairlineStrong : Color.white.opacity(isRecording ? 0.22 : 0.08),
+                        isNeedsApp ? palette.hairlineStrong : Color.white.opacity(palette.isDark ? 0.16 : 0.06),
                         lineWidth: isNeedsApp ? 1.25 : 0.75
                     )
                 )
-                .shadow(
-                    color: (isRecording ? palette.cancelTint : Color.black).opacity(isRecording ? 0.34 : 0.16),
-                    radius: isRecording ? 14 : 9,
-                    y: 4
-                )
+                .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.18), radius: 12, y: 4)
 
-            if isRecording {
-                if isLocked {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.white)
-                        .frame(width: 22, height: 22)
-                } else {
-                    InkWaveVisualizer(
-                        meter: model.meter,
-                        active: true,
-                        processing: false,
-                        color: .white,
-                        barCount: 5,
-                        maxHeight: 24
-                    )
-                }
-            } else if isProcessing {
+            if isRecording || isProcessing {
                 InkWaveVisualizer(
                     meter: model.meter,
                     active: true,
-                    processing: true,
-                    color: iconColor,
-                    barCount: 3,
-                    maxHeight: 18
+                    processing: isProcessing,
+                    color: palette.orbIcon,
+                    barCount: 7,
+                    maxHeight: 26
                 )
             } else {
                 Image(systemName: isNeedsApp ? "mic" : (model.isCorrecting ? "pencil" : "mic.fill"))
-                    .font(.system(size: model.isCompactHeight ? 22 : 28, weight: .medium))
-                    .foregroundStyle(iconColor)
+                    .font(.system(size: model.isCompactHeight ? 23 : 29, weight: .medium))
+                    .foregroundStyle(isNeedsApp ? palette.ink : palette.orbIcon)
                     .t4SymbolReplace()
             }
         }
-        .frame(width: diameter + 18, height: diameter + 12)
-        .scaleEffect(pressed ? 0.94 : 1)
+        .frame(width: baseDiameter + 24, height: baseDiameter + 18)
+        .scaleEffect(pressed ? 0.95 : 1)
         .offset(x: dragX)
-        .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isRecording)
+        .animation(.spring(response: 0.26, dampingFraction: 0.80), value: isRecording)
         .animation(.spring(response: 0.22, dampingFraction: 0.84), value: dragX)
         .animation(.easeOut(duration: 0.12), value: pressed)
         .contentShape(Circle())
@@ -459,7 +459,7 @@ private struct EditorialCircularMicButton: View {
     }
 }
 
-private struct AcousticRippleRings: View {
+private struct CalmAcousticHalo: View {
     let meter: AudioLevelMeter
     let color: Color
     let processing: Bool
@@ -468,19 +468,70 @@ private struct AcousticRippleRings: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
-            let level = processing ? CGFloat(0.25 + 0.15 * sin(t * 3.8)) : CGFloat(meter.current)
-            ZStack {
-                Circle()
-                    .fill(color.opacity(0.14 + Double(level) * 0.14))
-                    .frame(width: baseDiameter + 14 + level * 18, height: baseDiameter + 14 + level * 18)
-                Circle()
-                    .stroke(color.opacity(0.22 + Double(level) * 0.18), lineWidth: 1)
-                    .frame(width: baseDiameter + 24 + level * 26, height: baseDiameter + 24 + level * 26)
-            }
+            let level = processing ? CGFloat(0.22 + 0.14 * sin(t * 3.6)) : CGFloat(meter.current)
+            let ringSize = baseDiameter + 12 + level * 18
+            Circle()
+                .fill(color)
+                .frame(width: ringSize, height: ringSize)
         }
         .allowsHitTesting(false)
     }
 }
+
+// MARK: - Typeless-Inspired Quick Translation Target Selector
+
+private struct TranslateLanguageOverlay: View {
+    @ObservedObject var model: KeyboardModel
+    let palette: KBPalette
+
+    private let quickLanguages: [TranslationLanguage] = [
+        .english, .simplifiedChinese, .japanese, .korean, .french, .german
+    ]
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text(L("选择翻译目标语言", "Translate Into"))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.secondary)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                ForEach(quickLanguages) { lang in
+                    let selected = model.translationTarget == lang
+                    Button {
+                        model.setTranslationLanguage(lang)
+                    } label: {
+                        Text(lang.displayName)
+                            .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? palette.pillForeground : palette.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(selected ? palette.pillFill : palette.key, in: Capsule())
+                    }
+                    .buttonStyle(KeyPressStyle(feedback: .modifier))
+                }
+            }
+            .padding(.horizontal, 16)
+
+            Button {
+                model.showsTranslatePicker = false
+            } label: {
+                Text(L("取消", "Cancel"))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 28)
+                    .frame(height: 36)
+                    .background(palette.ghostCircle, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.ultraThinMaterial)
+    }
+}
+
+// MARK: - Top Bar & Side Controls
 
 private struct ModeStrip: View {
     @ObservedObject var model: KeyboardModel
@@ -490,34 +541,36 @@ private struct ModeStrip: View {
         let modes = DictationMode.keyboardOrder
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
+                HStack(spacing: 8) {
                     ForEach(modes) { mode in
                         let selected = mode == model.mode
                         let available = model.isAvailable(mode)
                         Button {
-                            if mode != model.mode { model.select(mode, haptic: true) }
+                            model.select(mode, haptic: true)
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                                 proxy.scrollTo(mode, anchor: .center)
                             }
                         } label: {
-                            VStack(spacing: 3) {
+                            HStack(spacing: 3) {
                                 Text(mode.title)
-                                    .font(.system(size: 13.5, weight: selected && available ? .semibold : .regular))
-                                    .foregroundStyle(available ? (selected ? palette.ink : palette.secondary) : palette.secondary.opacity(0.38))
+                                    .font(.system(size: 13.5, weight: selected && available ? .semibold : .medium))
                                     .lineLimit(1)
-                                Rectangle()
-                                    .fill(selected && available ? palette.cancelTint : .clear)
-                                    .frame(height: 1.75)
-                                    .cornerRadius(1)
+                                if selected && mode.kind == .translation {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                }
                             }
-                            .padding(.vertical, 6)
-                            .contentShape(Rectangle())
+                            .foregroundStyle(available ? (selected ? palette.ink : palette.secondary) : palette.secondary.opacity(0.36))
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(selected && available ? palette.ghostCircle : Color.clear, in: Capsule())
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .id(mode)
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
             }
             .mask {
                 LinearGradient(
@@ -575,7 +628,6 @@ private struct CorrectionChip: View {
         .padding(.horizontal, 10)
         .frame(height: 32)
         .background(palette.ghostCircle, in: Capsule())
-        .overlay(Capsule().strokeBorder(palette.hairlineStrong, lineWidth: 0.5))
     }
 
     private var label: String {
@@ -601,8 +653,6 @@ private struct SideActionKey: View {
     let palette: KBPalette
     let action: () -> Void
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 15, style: .continuous) }
-
     var body: some View {
         let filled = armed && activeTint != nil
         Button(action: action) {
@@ -613,14 +663,13 @@ private struct SideActionKey: View {
                     .font(.system(size: 10.5, weight: .medium))
             }
             .foregroundStyle(filled ? .white : (activeTint ?? palette.ink))
-            .frame(width: 58, height: 52)
-            .background(filled ? (activeTint ?? palette.pillFill) : palette.ghostCircle, in: shape)
-            .overlay(shape.strokeBorder(filled ? .clear : palette.hairline, lineWidth: 0.5))
+            .frame(width: 56, height: 52)
+            .background(filled ? (activeTint ?? palette.pillFill) : palette.ghostCircle, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .scaleEffect(1 + pull * 0.10)
         }
         .buttonStyle(KeyPressStyle(feedback: .modifier))
         .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.35)
+        .opacity(enabled ? 1 : 0.32)
         .accessibilityLabel(title)
     }
 }
@@ -631,8 +680,6 @@ private struct DeleteSideKey: View {
     let enabled: Bool
     @State private var armedClear = false
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 15, style: .continuous) }
-
     var body: some View {
         VStack(spacing: 3) {
             Image(systemName: armedClear ? "xmark" : "delete.left")
@@ -641,10 +688,9 @@ private struct DeleteSideKey: View {
                 .font(.system(size: 10.5, weight: .medium))
         }
         .foregroundStyle(armedClear ? .white : palette.ink)
-        .frame(width: 58, height: 52)
-        .background(armedClear ? palette.cancelTint : palette.ghostCircle, in: shape)
-        .overlay(shape.strokeBorder(armedClear ? .clear : palette.hairline, lineWidth: 0.5))
-        .opacity(enabled ? 1 : 0.35)
+        .frame(width: 56, height: 52)
+        .background(armedClear ? palette.cancelTint : palette.ghostCircle, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opacity(enabled ? 1 : 0.32)
         .allowsHitTesting(enabled)
         .modifier(KeyRepeat(
             feedback: .delete,
@@ -673,7 +719,6 @@ private struct CircleIconButton: View {
                 .foregroundStyle(palette.secondary)
                 .frame(width: 38, height: 38)
                 .background(palette.ghostCircle, in: Circle())
-                .overlay(Circle().strokeBorder(palette.hairline, lineWidth: 0.5))
         }
         .buttonStyle(KeyPressStyle(feedback: .modifier))
         .accessibilityLabel(label)
@@ -703,7 +748,6 @@ private struct KeyCap: View {
             .frame(width: width)
             .frame(maxHeight: .infinity)
             .background(function ? palette.functionKey : palette.key, in: shape)
-            .overlay(shape.strokeBorder(palette.hairline, lineWidth: 0.5))
             .shadow(color: palette.keyShadow, radius: 0, y: 1)
         }
         .buttonStyle(KeyPressStyle(feedback: function ? .modifier : .character))

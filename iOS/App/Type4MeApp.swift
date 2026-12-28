@@ -34,7 +34,7 @@ enum AppLinks {
 }
 
 enum AppTab: Hashable {
-    case home, vocabulary, settings
+    case home, history, vocabulary, settings
 }
 
 struct PendingImport: Identifiable {
@@ -108,15 +108,11 @@ final class AppModel: ObservableObject {
         queuedSheet = nil
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
-            if self.activeSheet == nil {
-                self.activeSheet = next
-            }
+            if self.activeSheet == nil { self.activeSheet = next }
         }
     }
 
-    func openScanner(seed: String? = nil) {
-        present(.scanner(seed: seed))
-    }
+    func openScanner(seed: String? = nil) { present(.scanner(seed: seed)) }
 
     func finishScan(payload: Type4MeTransferPayload) {
         present(.importPayload(PendingImport(payload: payload)))
@@ -154,7 +150,6 @@ final class AppModel: ObservableObject {
         history.refreshDayRollover()
         session.appDidBecomeActive()
         guard onboardingCompleted, hasConfig, micGranted, !session.isActive else { return }
-        // Don't interrupt an active import or scanner sheet with AI consent.
         guard activeSheet == nil else { return }
         startSession(trigger: L("打开 App", "app opened"))
     }
@@ -173,7 +168,7 @@ final class AppModel: ObservableObject {
         if session.isActive {
             session.endSession(reason: L("手动关闭", "turned off manually"))
         } else {
-            startSession(trigger: L("首页开启", "home toggle"))
+            startSession(trigger: L("手动开启", "manual toggle"))
         }
     }
 
@@ -224,7 +219,6 @@ final class AppModel: ObservableObject {
             "已从 \(payload.sourceName ?? "Mac") 同步：识别 \(asrCount)、模型 \(llmCount)、模式 \(modes.count)、热词 \(hotwords.count)、替换 \(snippets.count)",
             "Synced from \(payload.sourceName ?? "Mac"): \(asrCount) ASR, \(llmCount) LLM, \(modes.count) modes, \(hotwords.count) hotwords, \(snippets.count) snippets"
         ))
-        // Defer session start until after the ImportView sheet finishes dismissing.
         if onboardingCompleted, hasConfig, micGranted, !session.isActive {
             if AIConsent.isGranted {
                 session.startSession(trigger: L("导入配置", "after import"))
@@ -243,7 +237,6 @@ final class AppModel: ObservableObject {
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
-    @ObservedObject private var vocabulary = VocabularyStore.shared
 
     private var showsDock: Bool {
         !(model.tab == .settings && !model.settingsPath.isEmpty)
@@ -257,6 +250,8 @@ struct RootView: View {
                         switch model.tab {
                         case .home:
                             NavigationStack { HomeView() }
+                        case .history:
+                            NavigationStack { HistoryTabView() }
                         case .vocabulary:
                             NavigationStack { VocabularyStudioView() }
                         case .settings:
@@ -269,9 +264,9 @@ struct RootView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if showsDock {
-                        EditorialFloatingDock(selection: $model.tab, vocabCount: vocabulary.totalCount)
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 10)
+                        FloatingTabPill(selection: $model.tab)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -302,37 +297,43 @@ struct RootView: View {
     }
 }
 
-/// Editorial Ink floating pill dock (navbar.gallery inspired).
-private struct EditorialFloatingDock: View {
+/// Typeless-inspired airy frosted floating 4-tab capsule bar.
+private struct FloatingTabPill: View {
     @Binding var selection: AppTab
-    let vocabCount: Int
 
     var body: some View {
-        HStack(spacing: 4) {
-            dockButton(.home, title: L("手稿", "Notes"))
-            dockButton(.vocabulary, title: vocabCount > 0 ? L("词库 \(vocabCount)", "Vocab \(vocabCount)") : L("词库", "Vocab"))
-            dockButton(.settings, title: L("模型与设置", "Settings"))
+        HStack(spacing: 2) {
+            tabItem(.home, icon: "house", activeIcon: "house.fill", title: L("首页", "Home"))
+            tabItem(.history, icon: "clock.arrow.circlepath", activeIcon: "clock.arrow.circlepath", title: L("历史记录", "History"))
+            tabItem(.vocabulary, icon: "book.closed", activeIcon: "book.closed.fill", title: L("词典", "Dictionary"))
+            tabItem(.settings, icon: "gearshape", activeIcon: "gearshape.fill", title: L("设置", "Settings"))
         }
         .padding(5)
-        .background(Ink.dock, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.22), radius: 16, y: 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Ink.dock.opacity(0.86), in: Capsule())
+        .overlay(Capsule().strokeBorder(Ink.hairline.opacity(0.75), lineWidth: 0.5))
+        .shadow(color: Color.black.opacity(0.08), radius: 18, y: 6)
     }
 
-    private func dockButton(_ tab: AppTab, title: String) -> some View {
+    private func tabItem(_ tab: AppTab, icon: String, activeIcon: String, title: String) -> some View {
         let active = selection == tab
         return Button {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
                 selection = tab
             }
         } label: {
-            Text(title)
-                .font(.system(size: 13, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? Ink.dock : Ink.dockForeground.opacity(0.76))
-                .lineLimit(1)
-                .padding(.horizontal, 16)
-                .frame(height: 36)
-                .background(active ? Ink.dockForeground : Color.clear, in: Capsule())
+            VStack(spacing: 3) {
+                Image(systemName: active ? activeIcon : icon)
+                    .font(.system(size: 17, weight: active ? .semibold : .regular))
+                Text(title)
+                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? Ink.primary : Ink.secondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 48)
+            .background(active ? Ink.dockActivePill : Color.clear, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)

@@ -62,6 +62,8 @@ final class KeyboardModel: ObservableObject {
     @Published private(set) var clipboardSuggestion: String?
     @Published var keyboardAppearance: UIKeyboardAppearance = .default
     @Published var isCompactHeight = false
+    @Published var translationTarget: TranslationLanguage = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
+    @Published var showsTranslatePicker = false
 
     /// Read directly at 30 fps by `InkWaveVisualizer` via `SharedTelemetryBus` (`mmap`).
     let meter: AudioLevelMeter = {
@@ -112,6 +114,8 @@ final class KeyboardModel: ObservableObject {
         KeyFeedback.reload()
         mode = SharedSettings.selectedMode
         llmConfigured = SharedSettings.llmConfigured
+        translationTarget = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
+        showsTranslatePicker = false
         if !llmConfigured, mode.usesLLM { mode = .quick }
         SharedSettings.keyboardLastSeen = Date()
         DarwinNotifier.post(DarwinName.keyboardAppeared)
@@ -143,6 +147,7 @@ final class KeyboardModel: ObservableObject {
         // Note: if `.processing`, we keep `requestID` alive so a result arriving
         // moments later still copies to the clipboard instead of being silently dropped.
         correction = .none
+        showsTranslatePicker = false
         clipboardSuggestion = nil
         clipboardSuggestionCount = nil
     }
@@ -216,9 +221,29 @@ final class KeyboardModel: ObservableObject {
             show(L("请先在 Type4Me 中配置处理模型", "Configure a text model in Type4Me first"), kind: .error)
             return
         }
+        if newMode == mode, newMode.kind == .translation {
+            showsTranslatePicker.toggle()
+            if haptic { KeyFeedback.playSelection() }
+            return
+        }
+        showsTranslatePicker = false
         mode = newMode
         SharedSettings.selectedMode = newMode
         if haptic { KeyFeedback.playSelection() }
+    }
+
+    func setTranslationLanguage(_ lang: TranslationLanguage) {
+        var all = ModeLibrary.all
+        if let idx = all.firstIndex(where: { $0.kind == .translation }) {
+            all[idx].targetLanguage = lang.rawValue
+            ModeLibrary.all = all
+        }
+        translationTarget = lang
+        showsTranslatePicker = false
+        mode = .translation
+        SharedSettings.selectedMode = .translation
+        KeyFeedback.playSelection()
+        show(L("翻译目标：\(lang.displayName)", "Translate → \(lang.displayName)"), kind: .info, duration: 1.4)
     }
 
     // MARK: - Mic Controls
@@ -460,6 +485,7 @@ final class KeyboardModel: ObservableObject {
     func exitCorrection() {
         foldTask?.cancel()
         correction = .none
+        showsTranslatePicker = false
     }
 
     var isCorrecting: Bool { correction != .none || correctionInFlight != nil }
@@ -487,6 +513,7 @@ final class KeyboardModel: ObservableObject {
         if res.copiedFallback {
             show(L("选中位置已变，结果已复制", "Selection changed; copied result"), kind: .success)
             correction = .none
+        showsTranslatePicker = false
             return
         }
         correction = .corrected(Corrected(
