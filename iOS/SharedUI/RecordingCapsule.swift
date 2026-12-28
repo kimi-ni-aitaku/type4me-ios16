@@ -31,8 +31,8 @@ final class AudioLevelMeter: @unchecked Sendable {
 /// so 60 fps `Canvas` waveforms and voice-reactive aurora fields move with
 /// silky elastic inertia (zero SwiftUI state churn, zero Metal compile overhead).
 final class WaveEnvelopeState {
-    var smoothed: Double = 0.08
-    var peakTrail: Double = 0.08
+    var smoothed: Double = 0
+    var peakTrail: Double = 0
     var ripplePhase: Double = 0
     var lastTime: TimeInterval = 0
 
@@ -41,16 +41,17 @@ final class WaveEnvelopeState {
         let dt = lastTime > 0 ? min(0.05, max(0.001, now - lastTime)) : (1.0 / 60.0)
         lastTime = now
 
-        // Fast attack so syllables pop responsively; silky release so motion glides down cleanly.
-        let rate = clamped > smoothed ? 20.0 : 7.0
+        // Fast attack for responsive speech syllables; brisk release so silence settles calmly.
+        let rate = clamped > smoothed ? 18.0 : 9.5
         smoothed += (clamped - smoothed) * (1.0 - exp(-rate * dt))
 
-        // Slower luminous trail for aurora bloom & concentric ripples.
-        let trailRate = smoothed > peakTrail ? 8.5 : 3.2
+        let trailRate = smoothed > peakTrail ? 8.0 : 4.2
         peakTrail += (smoothed - peakTrail) * (1.0 - exp(-trailRate * dt))
 
-        // Ripple propagation speeds up organically while speaking.
-        ripplePhase += dt * (0.55 + smoothed * 1.35)
+        // Ripple phase only advances noticeably when real speech energy is present.
+        if peakTrail > 0.10 {
+            ripplePhase += dt * (0.45 + smoothed * 1.15)
+        }
         return (smoothed, peakTrail, ripplePhase)
     }
 }
@@ -88,57 +89,57 @@ struct LivingAuroraField: View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             let raw: Double = {
-                if reduceMotion { return 0.25 }
-                if mood == .processing { return 0.30 + 0.16 * sin(t * 3.8) }
+                if reduceMotion { return 0.16 }
+                if mood == .processing { return 0.24 + 0.12 * sin(t * 3.6) }
                 return Double(meter.current)
             }()
             let state = reduceMotion
-                ? (energy: 0.24, trail: 0.24, ripple: 0.0)
-                : env.step(target: max(0.06, raw), now: t)
+                ? (energy: 0.14, trail: 0.14, ripple: 0.0)
+                : env.step(target: raw, now: t)
 
             Canvas { ctx, size in
                 let center = CGPoint(x: size.width * 0.5, y: size.height * orbCenterYRatio)
                 let colors = paletteColors
-                let bloom = 1.0 + state.trail * 0.48
+                let bloom = 0.86 + state.trail * 0.52
 
-                // 1. Two gently orbiting luminous aurora clouds that expand & brighten with voice energy
+                // 1. Calm ambient aurora clouds that stay whisper-soft in silence and expand when speaking
                 let driftA = CGPoint(
-                    x: center.x + CGFloat(cos(t * 0.85)) * (26 + CGFloat(state.trail) * 24),
-                    y: center.y + CGFloat(sin(t * 0.70)) * 14
+                    x: center.x + CGFloat(cos(t * 0.72)) * (16 + CGFloat(state.trail) * 26),
+                    y: center.y + CGFloat(sin(t * 0.60)) * 10
                 )
                 let driftB = CGPoint(
-                    x: center.x - CGFloat(cos(t * 0.72 + 1.2)) * (30 + CGFloat(state.trail) * 20),
-                    y: center.y - CGFloat(sin(t * 0.90 + 0.6)) * 16
+                    x: center.x - CGFloat(cos(t * 0.62 + 1.2)) * (18 + CGFloat(state.trail) * 22),
+                    y: center.y - CGFloat(sin(t * 0.78 + 0.6)) * 12
                 )
 
-                let radiusA = max(size.width, size.height) * 0.44 * CGFloat(bloom)
-                let radiusB = max(size.width, size.height) * 0.38 * CGFloat(0.95 + state.energy * 0.42)
+                let radiusA = max(size.width, size.height) * 0.40 * CGFloat(bloom)
+                let radiusB = max(size.width, size.height) * 0.34 * CGFloat(0.84 + state.energy * 0.44)
 
-                let alphaBoost = isDark ? (0.24 + state.trail * 0.26) : (0.28 + state.trail * 0.30)
+                let alphaBoost = isDark ? (0.12 + state.trail * 0.28) : (0.15 + state.trail * 0.32)
                 drawSoftBlob(in: &ctx, center: driftA, radius: radiusA, color: colors.primary.opacity(alphaBoost))
-                drawSoftBlob(in: &ctx, center: driftB, radius: radiusB, color: colors.secondary.opacity(alphaBoost * 0.88))
+                drawSoftBlob(in: &ctx, center: driftB, radius: radiusB, color: colors.secondary.opacity(alphaBoost * 0.85))
 
-                // 2. Center vocal core glow directly behind the orb
-                let coreRadius = 56 + CGFloat(state.energy) * 58
-                drawSoftBlob(in: &ctx, center: center, radius: coreRadius, color: colors.core.opacity(0.22 + state.energy * 0.36))
+                // 2. Center vocal core glow directly behind the orb (barely visible when silent)
+                let coreRadius = 46 + CGFloat(state.energy) * 54
+                drawSoftBlob(in: &ctx, center: center, radius: coreRadius, color: colors.core.opacity(0.08 + state.energy * 0.36))
 
-                // 3. Three concentric expanding acoustic ripple rings triggered by speech energy
+                // 3. Concentric expanding acoustic ripple rings — strictly silent when not speaking!
                 if !reduceMotion {
-                    let ringEnergy = mood == .processing ? 0.45 : max(0, (state.trail - 0.09) * 1.45)
+                    let ringEnergy = mood == .processing ? 0.30 : max(0, (state.trail - 0.14) * 1.35)
                     if ringEnergy > 0.02 {
                         for idx in 0..<3 {
                             let phase = (state.ripple + Double(idx) / 3.0).truncatingRemainder(dividingBy: 1.0)
                             let eased = 1.0 - pow(1.0 - phase, 2.2)
-                            let r = 44 + CGFloat(eased) * (74 + CGFloat(state.trail) * 34)
-                            let fade = sin(phase * .pi) * (1.0 - phase * 0.35)
-                            let ringOpacity = min(0.55, ringEnergy * fade * (isDark ? 0.50 : 0.44))
+                            let r = 46 + CGFloat(eased) * (62 + CGFloat(state.trail) * 32)
+                            let fade = sin(phase * .pi) * (1.0 - phase * 0.40)
+                            let ringOpacity = min(0.38, ringEnergy * fade * (isDark ? 0.42 : 0.36))
                             guard ringOpacity > 0.01 else { continue }
 
                             let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
                             ctx.stroke(
                                 Path(ellipseIn: rect),
                                 with: .color(colors.ring.opacity(ringOpacity)),
-                                lineWidth: CGFloat(2.2 - phase * 1.3)
+                                lineWidth: CGFloat(1.8 - phase * 1.1)
                             )
                         }
                     }
@@ -273,8 +274,8 @@ struct FluidAcousticWave: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-            let raw = processing ? (0.30 + 0.16 * sin(t * 4.2)) : Double(meter.current)
-            let energy = reduceMotion ? 0.32 : envelope.step(target: max(0.08, raw), now: t).energy
+            let raw = processing ? (0.26 + 0.14 * sin(t * 4.0)) : Double(meter.current)
+            let energy = reduceMotion ? 0.22 : envelope.step(target: raw, now: t).energy
 
             Canvas { ctx, size in
                 switch style {
@@ -300,12 +301,13 @@ struct FluidAcousticWave: View {
         for i in 0..<count {
             let norm = (Double(i) - center) / center
             let dist = abs(norm)
-            let bell = exp(-dist * dist * 1.35)
-            let primary = 0.50 + 0.50 * sin(t * 10.5 - dist * 2.9 + Double(i % 3) * 0.7)
-            let secondary = 0.50 + 0.50 * cos(t * 6.2 + norm * 2.5)
-            let motion = 0.65 * primary + 0.35 * secondary
-            let level = 0.16 + 0.84 * pow(energy, 0.78) * motion
-            let h = max(4.2, maxH * CGFloat(bell * level + 0.10 * (1 - dist * 0.4)))
+            let bell = exp(-dist * dist * 1.45)
+            // Quiet state rests as calm low dots (~4..6 pt); speaking blooms crisply and proportionally.
+            let idleBreath = 0.04 + 0.03 * (0.5 + 0.5 * sin(t * 2.6 - dist * 1.8))
+            let primary = 0.50 + 0.50 * sin(t * 10.2 - dist * 2.8 + Double(i % 3) * 0.7)
+            let secondary = 0.50 + 0.50 * cos(t * 6.0 + norm * 2.4)
+            let speechWave = energy * (0.42 + 0.58 * (0.65 * primary + 0.35 * secondary))
+            let h = max(3.6, maxH * CGFloat(idleBreath + bell * speechWave * 0.94))
 
             let rect = CGRect(
                 x: startX + CGFloat(i) * (barW + gap),
@@ -340,11 +342,13 @@ struct FluidAcousticWave: View {
         for i in 0..<count {
             let norm = (Double(i) - center) / center
             let dist = abs(norm)
-            let bell = 0.45 + 0.55 * exp(-dist * dist * 1.4)
-            let speed = processing ? 5.6 : 8.6
-            let phase = processing ? (t * speed - Double(i) * 0.62) : (t * speed - dist * 2.6)
+            let bell = 0.40 + 0.60 * exp(-dist * dist * 1.45)
+            let speed = processing ? 5.2 : 8.4
+            let phase = processing ? (t * speed - Double(i) * 0.62) : (t * speed - dist * 2.5)
             let wave = 0.5 + 0.5 * sin(phase)
-            let amp = processing ? (0.34 + 0.46 * wave) : (0.18 + 0.82 * pow(energy, 0.78) * (0.38 + 0.62 * wave))
+            let amp = processing
+                ? (0.20 + 0.42 * wave)
+                : (0.06 + energy * (0.40 + 0.60 * wave))
             let h = max(dotW, maxH * CGFloat(bell * amp))
 
             let rect = CGRect(

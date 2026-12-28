@@ -98,12 +98,17 @@ struct OnboardingView: View {
                         T4Badge(text: L("已检测到", "Detected"), tint: Ink.forest, fill: Ink.forestSoft)
                     }
                 }
-                Text(L("1. 点「前往设置」→ 键盘 → 开启 Type4Me\n2. 打开「允许完全访问」（仅用于跨进程语音通信）", "1. Tap Open Settings → Keyboards → Type4Me\n2. Enable Allow Full Access for App Group IPC"))
+                Text(L("1. 点下方按钮直达「键盘」列表 → 点「添加新键盘…」→ 选 Type4Me\n2. 再点进列表里的 Type4Me → 开启「允许完全访问」", "1. Tap below to open Keyboards → Add New Keyboard → Type4Me\n2. Tap Type4Me in the list → enable Allow Full Access"))
                     .font(.system(size: 13.5))
                     .foregroundStyle(Ink.secondary)
                     .lineSpacing(4)
-                Button(L("前往系统设置", "Open Settings")) { AppLinks.openSystemSettings() }
-                    .buttonStyle(SecondaryPaperButtonStyle())
+                HStack(spacing: 10) {
+                    Button(L("直达键盘设置", "Open Keyboards")) { AppLinks.openKeyboardSettings() }
+                        .buttonStyle(PrimaryInkButtonStyle())
+                    Button(L("App 设置", "App Settings")) { AppLinks.openSystemSettings() }
+                        .buttonStyle(SecondaryPaperButtonStyle())
+                        .frame(width: 112)
+                }
             }
             .editorialCard()
 

@@ -64,8 +64,10 @@ final class KeyboardModel: ObservableObject {
     @Published var isCompactHeight = false
     @Published var translationTarget: TranslationLanguage = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
     @Published var showsTranslatePicker = false
-    /// True once live speech is streaming directly into the host field via `setMarkedText`.
-    @Published private(set) var isStreamingInline = false
+    /// True once live speech is verified rendering directly inside the host field via `setMarkedText`.
+    /// Automatically stays `false` in apps that ignore `setMarkedText` (e.g. UU Remote / ToDesk),
+    /// causing the keyboard to seamlessly display the live preview banner instead.
+    @Published private(set) var inlineConfirmed = false
 
     /// Read directly at 60 fps by `LivingAuroraStage` / `FluidAcousticWave` via `SharedTelemetryBus` (`mmap`).
     let meter: AudioLevelMeter = {
@@ -89,6 +91,7 @@ final class KeyboardModel: ObservableObject {
     private var correctionInFlight: (request: CorrectionRequest, again: Bool)?
     private var pendingHotword: String?
     private var foldTask: Task<Void, Never>?
+    private var inlineVerifyTask: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var stateToken: DarwinNotifier.Token?
@@ -318,7 +321,8 @@ final class KeyboardModel: ObservableObject {
         replacedSelectionOnStart = correctionInFlight == nil ? controller.proxy.selectedText : nil
         hasInlineMarkedText = false
         inlineMarkedText = ""
-        isStreamingInline = false
+        inlineConfirmed = false
+        inlineVerifyTask?.cancel()
         liveText = ""
         notice = nil
         phase = .recording(locked: false)
@@ -393,7 +397,8 @@ final class KeyboardModel: ObservableObject {
         hasInlineMarkedText = false
         inlineMarkedText = ""
         replacedSelectionOnStart = nil
-        isStreamingInline = false
+        inlineConfirmed = false
+        inlineVerifyTask?.cancel()
         phase = .idle
         liveText = ""
         holdZone = .none
@@ -428,13 +433,30 @@ final class KeyboardModel: ObservableObject {
         proxy.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0))
         inlineMarkedText = text
         hasInlineMarkedText = true
-        if !isStreamingInline { isStreamingInline = true }
+
+        // Verify on the next UIKit turn whether the host field actually accepted `setMarkedText`.
+        // Native iOS apps (WeChat/Notes/Xiaohongshu) reflect it in `documentContextBeforeInput`;
+        // remote-desktop bridges (UU Remote / ToDesk) ignore it, triggering automatic keyboard fallback.
+        let tail = String(text.suffix(min(text.count, 8)))
+        let docID = startDocumentID
+        inlineVerifyTask?.cancel()
+        inlineVerifyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(24))
+            guard !Task.isCancelled, let self, self.hasInlineMarkedText,
+                  let p = self.controller?.proxy, p.documentIdentifier == docID
+            else { return }
+            let reflected = (p.documentContextBeforeInput ?? "").hasSuffix(tail)
+            if self.inlineConfirmed != reflected {
+                self.inlineConfirmed = reflected
+            }
+        }
     }
 
     private func clearInlineMarkedText(restoreSelection: Bool) {
+        inlineVerifyTask?.cancel()
         guard hasInlineMarkedText else { return }
         hasInlineMarkedText = false
-        isStreamingInline = false
+        inlineConfirmed = false
         inlineMarkedText = ""
         if let proxy = controller?.proxy, proxy.documentIdentifier == startDocumentID {
             proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
@@ -519,8 +541,9 @@ final class KeyboardModel: ObservableObject {
             if hasInlineMarkedText {
                 let alreadyMatches = (text == inlineMarkedText)
                     && (proxy.documentContextBeforeInput ?? "").hasSuffix(text)
+                inlineVerifyTask?.cancel()
                 hasInlineMarkedText = false
-                isStreamingInline = false
+                inlineConfirmed = false
                 inlineMarkedText = ""
                 if alreadyMatches {
                     // Zero-flicker instant commit of the live marked text already at the cursor.
@@ -538,8 +561,9 @@ final class KeyboardModel: ObservableObject {
             _ = DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .inserted))
             if let note { show(note) } else { show(L("已完成", "Done"), kind: .success, duration: 1.1) }
         } else {
+            inlineVerifyTask?.cancel()
             hasInlineMarkedText = false
-            isStreamingInline = false
+            inlineConfirmed = false
             inlineMarkedText = ""
             UIPasteboard.general.string = text
             TextEditEngine.ClipboardMemory.handledCount = UIPasteboard.general.changeCount

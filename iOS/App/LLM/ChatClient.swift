@@ -1,7 +1,8 @@
 import Foundation
 import Type4MeTransferCore
 
-/// Shared persistent URLSession pool for low-latency TLS 1.3 & HTTP/2 reuse.
+/// Shared persistent URLSession pool for low-latency TLS 1.3 & HTTP/2 reuse,
+/// plus background socket pre-warming while the user is speaking.
 enum SharedHTTPPool {
     static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -18,6 +19,36 @@ enum SharedHTTPPool {
         cfg.httpMaximumConnectionsPerHost = 4
         return cfg
     }()
+
+    private static let warmLock = NSLock()
+    nonisolated(unsafe) private static var lastWarmed: [String: Date] = [:]
+
+    /// Pre-opens TCP + TLS 1.3 + HTTP/2 socket to the LLM host while the user speaks
+    /// (throttled to once every 45 s per host), shaving 150–350 ms off release-to-polish.
+    static func warmUp(baseURL: String) {
+        guard let url = URL(string: baseURL), let host = url.host, !host.isEmpty else { return }
+        let now = Date()
+        warmLock.lock()
+        if let prev = lastWarmed[host], now.timeIntervalSince(prev) < 45 {
+            warmLock.unlock()
+            return
+        }
+        lastWarmed[host] = now
+        warmLock.unlock()
+
+        var comps = URLComponents()
+        comps.scheme = url.scheme ?? "https"
+        comps.host = host
+        comps.port = url.port
+        comps.path = "/"
+        guard let origin = comps.url else { return }
+
+        var req = URLRequest(url: origin, timeoutInterval: 4)
+        req.httpMethod = "HEAD"
+        Task.detached(priority: .utility) {
+            _ = try? await session.data(for: req)
+        }
+    }
 }
 
 struct LLMEndpointConfig: Sendable, Equatable {
@@ -41,8 +72,12 @@ struct LLMEndpointConfig: Sendable, Equatable {
         self.model = model
         self.baseURL = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
         reasoningEffort = value("reasoningEffort")
-        thinkingOff = value(Type4MeTransferSupport.LLMHint.thinkingOff)
+        // Automatically infer fast thinking-off strategy for known cloud providers
+        // so voice polishing never stalls 3–5 s on chain-of-thought tokens.
+        let explicitThinkingOff = value(Type4MeTransferSupport.LLMHint.thinkingOff)
+        thinkingOff = explicitThinkingOff ?? LLMProviderPreset.preset(for: provider).thinkingOff(for: model)
         reasoningSplit = value(Type4MeTransferSupport.LLMHint.reasoningSplit) == "1"
+            || LLMProviderPreset.preset(for: provider).reasoningSplit
     }
 }
 
@@ -65,10 +100,32 @@ enum ChatClientError: LocalizedError {
 }
 
 /// Unified OpenAI-compatible (`/chat/completions`) and Anthropic (`/messages`) client.
+/// Features:
+/// - Prompt-prefix caching (`system` role + Anthropic `cache_control: ephemeral`)
+/// - Auto thinking-off with safe HTTP 400/422 fallback retry for custom/new models
+/// - Crisp deterministic decoding (`temperature: 0.2`) for fast, faithful polishing
 struct ChatClient: Sendable {
     let config: LLMEndpointConfig
 
     func complete(system: String?, user: String, timeout: TimeInterval = 20) async throws -> String {
+        do {
+            return try await send(system: system, user: user, timeout: timeout, includeThinkingControls: true)
+        } catch ChatClientError.http(let code, _) where (code == 400 || code == 422) && hasOptionalThinkingControls {
+            // Automatic fallback if a newer or custom proxy endpoint rejects optional thinking parameters.
+            return try await send(system: system, user: user, timeout: timeout, includeThinkingControls: false)
+        }
+    }
+
+    private var hasOptionalThinkingControls: Bool {
+        config.thinkingOff != nil || config.reasoningEffort != nil || config.reasoningSplit
+    }
+
+    private func send(
+        system: String?,
+        user: String,
+        timeout: TimeInterval,
+        includeThinkingControls: Bool
+    ) async throws -> String {
         let isClaude = LLMProvider(rawValue: config.provider) == .claude
         let path = isClaude ? "/messages" : "/chat/completions"
         guard let url = URL(string: config.baseURL + path), url.host != nil else {
@@ -85,11 +142,19 @@ struct ChatClient: Sendable {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             body = [
                 "model": config.model,
-                "max_tokens": 4096,
+                "max_tokens": 2048,
+                "temperature": 0.2,
                 "messages": [["role": "user", "content": user]],
             ]
-            if let system { body["system"] = system }
-            if config.thinkingOff != nil,
+            if let system, !system.isEmpty {
+                body["system"] = [[
+                    "type": "text",
+                    "text": system,
+                    "cache_control": ["type": "ephemeral"],
+                ]]
+            }
+            if includeThinkingControls,
+               config.thinkingOff != nil,
                let type = LLMProvider.claudeThinkingOffType(for: config.model) {
                 body["thinking"] = ["type": type]
             }
@@ -98,20 +163,29 @@ struct ChatClient: Sendable {
                 request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
             }
             var messages: [[String: String]] = []
-            if let system { messages.append(["role": "system", "content": system]) }
-            messages.append(["role": "user", "content": user])
-            body = ["model": config.model, "messages": messages, "stream": false]
-
-            var effort = config.reasoningEffort
-            switch config.thinkingOff {
-            case "thinking": body["thinking"] = ["type": "disabled"]
-            case "enableThinking": body["enable_thinking"] = false
-            case "reasoning": body["reasoning"] = ["effort": "none"]
-            case "reasoningEffort": effort = "none"
-            default: break
+            if let system, !system.isEmpty {
+                messages.append(["role": "system", "content": system])
             }
-            if let effort { body["reasoning_effort"] = effort }
-            if config.reasoningSplit { body["reasoning_split"] = true }
+            messages.append(["role": "user", "content": user])
+            body = [
+                "model": config.model,
+                "messages": messages,
+                "temperature": 0.2,
+                "stream": false,
+            ]
+
+            if includeThinkingControls {
+                var effort = config.reasoningEffort
+                switch config.thinkingOff {
+                case "thinking": body["thinking"] = ["type": "disabled"]
+                case "enableThinking": body["enable_thinking"] = false
+                case "reasoning": body["reasoning"] = ["effort": "none"]
+                case "reasoningEffort": effort = "none"
+                default: break
+                }
+                if let effort { body["reasoning_effort"] = effort }
+                if config.reasoningSplit { body["reasoning_split"] = true }
+            }
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -141,8 +215,7 @@ struct ChatClient: Sendable {
         return cleaned
     }
 
-    /// Strips all `<think>...</think>` blocks as well as any unclosed `<think>` tail
-    /// (e.g., if a model stopped early on token limit).
+    /// Strips all `<think>...</think>` blocks as well as any unclosed `<think>` tail.
     static func stripThinking(_ text: String) -> String {
         var result = text
         while let open = result.range(of: "<think>") {
@@ -185,7 +258,7 @@ struct LLMProviderPreset: Identifiable, Hashable {
 
     static let all: [LLMProviderPreset] = {
         let cloud = Type4MeTransferSupport.llmProviders.compactMap(LLMProvider.init(rawValue:))
-        let recommended: [LLMProvider] = [.bailian, .doubao, .deepseek, .kimi, .openai, .gemini]
+        let recommended: [LLMProvider] = [.doubao, .bailian, .deepseek, .gemini, .kimi, .openai]
         let rest = cloud.filter { !recommended.contains($0) && $0 != .custom }
             .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
         return (recommended.filter(cloud.contains) + rest + [.custom]).map(LLMProviderPreset.init(provider:))

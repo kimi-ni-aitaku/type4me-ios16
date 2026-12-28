@@ -251,6 +251,29 @@ struct SettingsView: View {
                 Hairline()
                 toggleRow(L("剪贴板快捷粘贴", "Clipboard Quick Paste"), isOn: $keyboardClipboard)
                     .t4OnChange(of: keyboardClipboard) { _, on in SharedSettings.keyboardClipboard = on }
+                Hairline()
+                Button { AppLinks.openKeyboardSettings() } label: {
+                    HStack(spacing: 12) {
+                        T4IconBadge(symbol: "keyboard", size: 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("系统键盘管理", "System Keyboards"))
+                                .font(.system(size: 15.5, weight: .medium))
+                                .foregroundStyle(Ink.primary)
+                            Text(L("直达「通用 › 键盘 › 键盘」开启或调整顺序", "Jump straight to General › Keyboard › Keyboards"))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Ink.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Ink.tertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .editorialCard(padding: 0)
 

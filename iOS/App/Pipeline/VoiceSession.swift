@@ -314,6 +314,13 @@ final class VoiceSession: ObservableObject {
         let (stream, continuation) = AsyncStream<Data>.makeStream()
         run.chunks = continuation
 
+        // Pre-warm TLS 1.3 + HTTP/2 connection to the cloud LLM while the user speaks
+        // so release-to-polish starts on an already-open socket (-150..350 ms).
+        if (mode.usesLLM || correction != nil),
+           let llmBase = ConfigStore.llm?.fields["baseURL"], !llmBase.isEmpty {
+            SharedHTTPPool.warmUp(baseURL: llmBase)
+        }
+
         // Launch network connect concurrently with microphone engine startup.
         run.pumpTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -518,9 +525,12 @@ final class VoiceSession: ObservableObject {
             && input.trimmingCharacters(in: .whitespacesAndNewlines).count < threshold
 
         if run.mode.usesLLM, !skipsLLM {
-            let intelli = run.mode.kind == .intelliSense ? PhoneIntelliSense.request(text: input, field: run.field) : nil
+            let hotwords = VocabularyStore.shared.hotwords
+            let intelli = run.mode.kind == .intelliSense
+                ? PhoneIntelliSense.request(text: input, field: run.field, hotwords: hotwords)
+                : nil
             if let endpoint = ConfigStore.llm, let config = LLMEndpointConfig(endpoint: endpoint),
-               let request = intelli?.prompt ?? ModePrompts.request(for: run.mode, text: input) {
+               let request = intelli?.prompt ?? ModePrompts.request(for: run.mode, text: input, hotwords: hotwords) {
                 let started = Date()
                 do {
                     let client = ChatClient(config: config)

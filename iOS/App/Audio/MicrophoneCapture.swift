@@ -253,7 +253,11 @@ final class MicrophoneCapture {
         vDSP_rmsqv(floatScratch, 1, &rms, vDSP_Length(count))
         converterLock.unlock()
 
-        let level = min(1, max(0, (20 * log10(max(rms, 0.000_01)) + 50) / 50))
+        // Studio-grade speech gate (-36 dB floor .. -6 dB peak) with perceptual curve
+        // so quiet ambient room noise sits near 0.00 while spoken syllables bloom crisply.
+        let db = 20 * log10(max(rms, 0.000_01))
+        let norm = min(1, max(0, (db + 36) / 30))
+        let level = norm > 0 ? powf(norm, 1.55) : 0
         SharedTelemetryBus.shared.writeLevel(level)
 
         queue.async { [weak self] in

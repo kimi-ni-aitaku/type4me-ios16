@@ -31,6 +31,29 @@ enum AppLinks {
             UIApplication.shared.open(url)
         }
     }
+
+    /// Deep-links directly into iOS Settings › General › Keyboard › Keyboards on iOS 16
+    /// (falling back cleanly to Type4Me's own Settings page if restricted).
+    @MainActor
+    static func openKeyboardSettings() {
+        let candidates = [
+            "App-prefs:General&path=Keyboard/KEYBOARDS",
+            "App-prefs:root=General&path=Keyboard/KEYBOARDS",
+            UIApplication.openSettingsURLString,
+        ]
+        openFirstSupported(candidates, index: 0)
+    }
+
+    @MainActor
+    private static func openFirstSupported(_ urls: [String], index: Int) {
+        guard index < urls.count, let url = URL(string: urls[index]) else { return }
+        UIApplication.shared.open(url, options: [:]) { success in
+            guard !success else { return }
+            Task { @MainActor in
+                openFirstSupported(urls, index: index + 1)
+            }
+        }
+    }
 }
 
 enum AppTab: Hashable {

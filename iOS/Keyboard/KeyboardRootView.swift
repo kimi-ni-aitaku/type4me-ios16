@@ -110,29 +110,36 @@ struct KeyboardRootView: View {
         .id(model.language)
     }
 
+    private var showsKeyboardLiveTranscript: Bool {
+        guard !isIdle else { return false }
+        if model.isCorrecting { return true }
+        // Automatically show live transcript inside keyboard when host app (e.g. UU Remote / ToDesk)
+        // does not render `setMarkedText` inline at the cursor.
+        return !model.liveText.isEmpty && !model.inlineConfirmed
+    }
+
     private var topBarHeight: CGFloat {
-        if model.isCorrecting && !isIdle {
-            return model.isCompactHeight ? 48 : 60
+        if showsKeyboardLiveTranscript {
+            return model.isCompactHeight ? 50 : 66
         }
         return model.isCompactHeight ? 42 : 48
     }
 
-    // MARK: - Top Bar (Clean Status Pill When Streaming Inline at Cursor!)
+    // MARK: - Top Bar (Auto Inline Pill vs UU Remote Fallback Transcript)
 
     @ViewBuilder
     private var topBar: some View {
         if !isIdle {
-            if model.isCorrecting {
-                // Selection correction cannot overwrite selected text inline, so show preview here
+            if showsKeyboardLiveTranscript {
                 RecordingCaption(
-                    phase: correctionCaptionPhase,
+                    phase: activeCaptionPhase,
                     meter: model.meter,
                     inkColor: palette.ink,
                     secondaryColor: palette.secondary
                 )
                 .transition(.opacity)
             } else {
-                // Speech streams directly at the cursor inside the target app — keep top clean & whisper-quiet!
+                // Speech is verified streaming right at the cursor — keep top whisper-clean!
                 liveStatusPill
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
@@ -211,7 +218,7 @@ struct KeyboardRootView: View {
             if model.mode.kind == .agentMode && model.liveText.isEmpty {
                 return L("描述要写的内容…", "Describe what to write…")
             }
-            return model.isStreamingInline
+            return model.inlineConfirmed
                 ? L("\(model.mode.title) · 实时输入中", "\(model.mode.title) · Streaming live")
                 : L("\(model.mode.title) · 正在倾听", "\(model.mode.title) · Listening")
         }()
@@ -230,10 +237,10 @@ struct KeyboardRootView: View {
         .background(palette.elevatedCircle, in: Capsule())
         .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.06), radius: 8, y: 2)
         .animation(.easeOut(duration: 0.14), value: model.holdZone)
-        .animation(.easeOut(duration: 0.14), value: model.isStreamingInline)
+        .animation(.easeOut(duration: 0.14), value: model.inlineConfirmed)
     }
 
-    private var correctionCaptionPhase: RecordingCaptionPhase {
+    private var activeCaptionPhase: RecordingCaptionPhase {
         switch model.phase {
         case .recording(let locked):
             return .recording(text: model.liveText, locked: locked)
@@ -588,19 +595,19 @@ private struct VoiceReactiveOrbAura: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
-            let raw = processing ? (0.30 + 0.16 * sin(t * 4.0)) : Double(meter.current)
-            let state = env.step(target: max(0.08, raw), now: t)
+            let raw = processing ? (0.24 + 0.12 * sin(t * 3.8)) : Double(meter.current)
+            let state = env.step(target: raw, now: t)
 
-            let haloSize = baseDiameter + 10 + CGFloat(state.energy) * 24
+            let haloSize = baseDiameter + 4 + CGFloat(state.energy) * 20
             let rimColor: Color = cancelArmed ? palette.cancelTint : (lockArmed ? palette.lockTint : palette.auroraTint)
 
             ZStack {
-                // Soft elastic breathing halo
+                // Soft elastic breathing halo — stays tight and calm when quiet
                 Circle()
-                    .fill(rimColor.opacity(0.20 + state.energy * 0.24))
+                    .fill(rimColor.opacity(0.08 + state.energy * 0.28))
                     .frame(width: haloSize, height: haloSize)
 
-                // Rotating luminous aurora rim (faster during processing, voice-driven while speaking)
+                // Rotating luminous aurora rim (subtle when quiet, vivid while speaking or processing)
                 Circle()
                     .stroke(
                         AngularGradient(
@@ -608,12 +615,12 @@ private struct VoiceReactiveOrbAura: View {
                                 ? [palette.cancelTint, palette.cancelTint.opacity(0.25), palette.cancelTint]
                                 : [Color(hex: 0x34D399), Color(hex: 0x38BDF8), Color(hex: 0x818CF8).opacity(0.55), Color(hex: 0x34D399)],
                             center: .center,
-                            angle: .radians(t * (processing ? 3.2 : 1.6))
+                            angle: .radians(t * (processing ? 3.0 : 1.3))
                         ),
-                        lineWidth: processing ? 2.6 : (1.8 + CGFloat(state.energy) * 1.6)
+                        lineWidth: processing ? 2.4 : (1.2 + CGFloat(state.energy) * 1.8)
                     )
-                    .frame(width: baseDiameter + 7 + CGFloat(state.energy) * 6, height: baseDiameter + 7 + CGFloat(state.energy) * 6)
-                    .opacity(0.65 + state.energy * 0.35)
+                    .frame(width: baseDiameter + 5 + CGFloat(state.energy) * 6, height: baseDiameter + 5 + CGFloat(state.energy) * 6)
+                    .opacity(0.35 + state.energy * 0.65)
             }
         }
         .allowsHitTesting(false)
