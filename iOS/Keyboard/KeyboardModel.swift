@@ -98,6 +98,7 @@ final class KeyboardModel: ObservableObject {
     private var liveTextToken: DarwinNotifier.Token?
     private var configToken: DarwinNotifier.Token?
     private var lastHandledDoneRequestID: UUID?
+    private var lastMemWarningLoggedAt = Date.distantPast
 
     init(controller: KeyboardViewController) {
         self.controller = controller
@@ -154,13 +155,20 @@ final class KeyboardModel: ObservableObject {
     func disappeared() {
         onScreen = false
         pingTask?.cancel()
+        inlineVerifyTask?.cancel()
+        foldTask?.cancel()
+        noticeTask?.cancel()
         TextEditEngine.ClipboardMemory.hiddenAt = Date()
         if case .recording = phase, let requestID {
             clearInlineMarkedText(restoreSelection: true)
             _ = DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID))
             resetToIdle()
         }
-        // Note: if `.processing`, we keep `requestID` alive so a result arriving
+        // Detach Darwin observers when idle so cached iOS 16 keyboard instances never pile up handlers.
+        if phase == .idle {
+            detachObservers()
+        }
+        // Note: if `.processing`, we keep `requestID` and `stateToken` alive so a result arriving
         // moments later still copies to the clipboard instead of being silently dropped.
         correction = .none
         showsTranslatePicker = false
@@ -168,9 +176,20 @@ final class KeyboardModel: ObservableObject {
         clipboardSuggestionCount = nil
     }
 
+    private func detachObservers() {
+        if let stateToken { DarwinNotifier.shared.remove(stateToken); self.stateToken = nil }
+        if let liveTextToken { DarwinNotifier.shared.remove(liveTextToken); self.liveTextToken = nil }
+        if let configToken { DarwinNotifier.shared.remove(configToken); self.configToken = nil }
+    }
+
     func handleMemoryWarning() {
         editor.purgeCaches()
-        if hasFullAccess {
+        if !onScreen && phase == .idle {
+            detachObservers()
+        }
+        let now = Date()
+        if hasFullAccess, now.timeIntervalSince(lastMemWarningLoggedAt) > 10 {
+            lastMemWarningLoggedAt = now
             SharedLog.add(L("键盘收到内存警告（\(SharedLog.memorySummary)）", "Keyboard memory warning (\(SharedLog.memorySummary))"))
         }
     }
@@ -403,6 +422,9 @@ final class KeyboardModel: ObservableObject {
         liveText = ""
         holdZone = .none
         holdPull = 0
+        if !onScreen {
+            detachObservers()
+        }
     }
 
     // MARK: - Direct In-Place Cursor Streaming (`setMarkedText`)

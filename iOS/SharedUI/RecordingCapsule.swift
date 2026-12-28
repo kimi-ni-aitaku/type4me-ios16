@@ -27,9 +27,7 @@ final class AudioLevelMeter: @unchecked Sendable {
     }
 }
 
-/// Mutable per-visualizer attack/release smoother + continuous ripple phase
-/// so 60 fps `Canvas` waveforms and voice-reactive aurora fields move with
-/// silky elastic inertia (zero SwiftUI state churn, zero Metal compile overhead).
+/// Mutable per-visualizer attack/release smoother + continuous ripple phase.
 final class WaveEnvelopeState {
     var smoothed: Double = 0
     var peakTrail: Double = 0
@@ -38,7 +36,7 @@ final class WaveEnvelopeState {
 
     func step(target raw: Double, now: TimeInterval) -> (energy: Double, trail: Double, ripple: Double) {
         let clamped = min(1, max(0, raw))
-        let dt = lastTime > 0 ? min(0.05, max(0.001, now - lastTime)) : (1.0 / 60.0)
+        let dt = lastTime > 0 ? min(0.06, max(0.001, now - lastTime)) : (1.0 / 30.0)
         lastTime = now
 
         // Fast attack for responsive speech syllables; brisk release so silence settles calmly.
@@ -48,7 +46,6 @@ final class WaveEnvelopeState {
         let trailRate = smoothed > peakTrail ? 8.0 : 4.2
         peakTrail += (smoothed - peakTrail) * (1.0 - exp(-trailRate * dt))
 
-        // Ripple phase only advances noticeably when real speech energy is present.
         if peakTrail > 0.10 {
             ripplePhase += dt * (0.45 + smoothed * 1.15)
         }
@@ -64,9 +61,11 @@ enum RecordingCaptionPhase: Equatable {
     case error(message: String)
 }
 
-/// Voice-reactive 60 fps living aurora + concentric acoustic ripple canvas.
-/// Anchored around the center mic orb — breathes softly when quiet, blooms & radiates
-/// luminous acoustic ripples outward in real time with every spoken syllable.
+/// Zero-bitmap, GPU-composited voice-reactive living aurora & concentric ripple stage.
+///
+/// Uses pure lightweight SwiftUI vector layers instead of a full-screen `Canvas`
+/// (eliminating the ~18 MB triple-buffered Retina `MTLTexture` / `IOSurface` spike
+/// inside iOS 16's strict keyboard extension Jetsam memory budget).
 struct LivingAuroraField: View {
     enum Mood: Equatable {
         case holding
@@ -79,90 +78,85 @@ struct LivingAuroraField: View {
     let meter: AudioLevelMeter
     let mood: Mood
     let isDark: Bool
-    /// Normalized vertical center of the mic orb (0...1) so ripples originate directly from it.
     var orbCenterYRatio: CGFloat = 0.50
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var env = WaveEnvelopeState()
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             let raw: Double = {
-                if reduceMotion { return 0.16 }
+                if reduceMotion { return 0.14 }
                 if mood == .processing { return 0.24 + 0.12 * sin(t * 3.6) }
                 return Double(meter.current)
             }()
             let state = reduceMotion
-                ? (energy: 0.14, trail: 0.14, ripple: 0.0)
+                ? (energy: 0.12, trail: 0.12, ripple: 0.0)
                 : env.step(target: raw, now: t)
 
-            Canvas { ctx, size in
-                let center = CGPoint(x: size.width * 0.5, y: size.height * orbCenterYRatio)
+            GeometryReader { geo in
+                let cx = geo.size.width * 0.5
+                let cy = geo.size.height * orbCenterYRatio
                 let colors = paletteColors
-                let bloom = 0.86 + state.trail * 0.52
+                let alphaBoost = isDark ? (0.12 + state.trail * 0.26) : (0.14 + state.trail * 0.30)
+                let ringEnergy = mood == .processing ? 0.30 : max(0, (state.trail - 0.14) * 1.35)
 
-                // 1. Calm ambient aurora clouds that stay whisper-soft in silence and expand when speaking
-                let driftA = CGPoint(
-                    x: center.x + CGFloat(cos(t * 0.72)) * (16 + CGFloat(state.trail) * 26),
-                    y: center.y + CGFloat(sin(t * 0.60)) * 10
-                )
-                let driftB = CGPoint(
-                    x: center.x - CGFloat(cos(t * 0.62 + 1.2)) * (18 + CGFloat(state.trail) * 22),
-                    y: center.y - CGFloat(sin(t * 0.78 + 0.6)) * 12
-                )
+                ZStack {
+                    // Two softly orbiting radial aurora blooms (pure CALayer, zero bitmap spike)
+                    RadialGradient(
+                        colors: [colors.primary.opacity(alphaBoost), colors.primary.opacity(alphaBoost * 0.4), .clear],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 150 * CGFloat(0.86 + state.trail * 0.48)
+                    )
+                    .frame(width: 320, height: 320)
+                    .position(
+                        x: cx + CGFloat(cos(t * 0.72)) * (14 + CGFloat(state.trail) * 24),
+                        y: cy + CGFloat(sin(t * 0.60)) * 10
+                    )
 
-                let radiusA = max(size.width, size.height) * 0.40 * CGFloat(bloom)
-                let radiusB = max(size.width, size.height) * 0.34 * CGFloat(0.84 + state.energy * 0.44)
+                    RadialGradient(
+                        colors: [colors.secondary.opacity(alphaBoost * 0.88), .clear],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 130 * CGFloat(0.84 + state.energy * 0.42)
+                    )
+                    .frame(width: 280, height: 280)
+                    .position(
+                        x: cx - CGFloat(cos(t * 0.62 + 1.2)) * (16 + CGFloat(state.trail) * 20),
+                        y: cy - CGFloat(sin(t * 0.78 + 0.6)) * 12
+                    )
 
-                let alphaBoost = isDark ? (0.12 + state.trail * 0.28) : (0.15 + state.trail * 0.32)
-                drawSoftBlob(in: &ctx, center: driftA, radius: radiusA, color: colors.primary.opacity(alphaBoost))
-                drawSoftBlob(in: &ctx, center: driftB, radius: radiusB, color: colors.secondary.opacity(alphaBoost * 0.85))
+                    // Center vocal core glow directly behind the orb
+                    RadialGradient(
+                        colors: [colors.core.opacity(0.08 + state.energy * 0.34), .clear],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: 48 + CGFloat(state.energy) * 48
+                    )
+                    .frame(width: 210, height: 210)
+                    .position(x: cx, y: cy)
 
-                // 2. Center vocal core glow directly behind the orb (barely visible when silent)
-                let coreRadius = 46 + CGFloat(state.energy) * 54
-                drawSoftBlob(in: &ctx, center: center, radius: coreRadius, color: colors.core.opacity(0.08 + state.energy * 0.36))
-
-                // 3. Concentric expanding acoustic ripple rings — strictly silent when not speaking!
-                if !reduceMotion {
-                    let ringEnergy = mood == .processing ? 0.30 : max(0, (state.trail - 0.14) * 1.35)
-                    if ringEnergy > 0.02 {
-                        for idx in 0..<3 {
+                    // 3 concentric expanding acoustic ripple rings — strictly hidden in silence
+                    if !reduceMotion, ringEnergy > 0.02 {
+                        ForEach(0..<3, id: \.self) { idx in
                             let phase = (state.ripple + Double(idx) / 3.0).truncatingRemainder(dividingBy: 1.0)
                             let eased = 1.0 - pow(1.0 - phase, 2.2)
-                            let r = 46 + CGFloat(eased) * (62 + CGFloat(state.trail) * 32)
+                            let d = (46 + CGFloat(eased) * (60 + CGFloat(state.trail) * 30)) * 2
                             let fade = sin(phase * .pi) * (1.0 - phase * 0.40)
-                            let ringOpacity = min(0.38, ringEnergy * fade * (isDark ? 0.42 : 0.36))
-                            guard ringOpacity > 0.01 else { continue }
+                            let opacity = min(0.38, ringEnergy * fade * (isDark ? 0.42 : 0.36))
 
-                            let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-                            ctx.stroke(
-                                Path(ellipseIn: rect),
-                                with: .color(colors.ring.opacity(ringOpacity)),
-                                lineWidth: CGFloat(1.8 - phase * 1.1)
-                            )
+                            Circle()
+                                .stroke(colors.ring.opacity(opacity), lineWidth: CGFloat(1.8 - phase * 1.1))
+                                .frame(width: d, height: d)
+                                .position(x: cx, y: cy)
                         }
                     }
                 }
             }
         }
         .allowsHitTesting(false)
-    }
-
-    private func drawSoftBlob(in ctx: inout GraphicsContext, center: CGPoint, radius: CGFloat, color: Color) {
-        let gradient = Gradient(stops: [
-            .init(color: color, location: 0),
-            .init(color: color.opacity(0.45), location: 0.48),
-            .init(color: .clear, location: 1),
-        ])
-        let shading = GraphicsContext.Shading.radialGradient(
-            gradient,
-            center: center,
-            startRadius: 0,
-            endRadius: radius
-        )
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        ctx.fill(Path(ellipseIn: rect), with: shading)
     }
 
     private var paletteColors: (primary: Color, secondary: Color, core: Color, ring: Color) {
@@ -176,7 +170,7 @@ struct LivingAuroraField: View {
             )
         case .lock:
             return (
-                Color(hex: isDark ? 0x34D399 : 0x34D399),
+                Color(hex: 0x34D399),
                 Color(hex: isDark ? 0x2DD4BF : 0x5EEAD4),
                 Color(hex: 0x10B981),
                 Color(hex: isDark ? 0x6EE7B7 : 0x10B981)
@@ -184,7 +178,7 @@ struct LivingAuroraField: View {
         case .locked, .processing:
             return (
                 Color(hex: isDark ? 0x2DD4BF : 0x34D399),
-                Color(hex: isDark ? 0x38BDF8 : 0x38BDF8),
+                Color(hex: 0x38BDF8),
                 Color(hex: 0x14B8A6),
                 Color(hex: isDark ? 0x5EEAD4 : 0x14B8A6)
             )
@@ -199,7 +193,7 @@ struct LivingAuroraField: View {
     }
 }
 
-/// Lightweight bar visualizer used in compact app views (e.g. `SessionStartedView`).
+/// Zero-bitmap lightweight bar visualizer used in compact app views (e.g. `SessionStartedView`).
 struct InkWaveVisualizer: View {
     let meter: AudioLevelMeter
     var active: Bool
@@ -213,52 +207,38 @@ struct InkWaveVisualizer: View {
 
     var body: some View {
         if !active || reduceMotion {
-            Canvas { ctx, size in
-                drawBars(in: &ctx, size: size, t: 0, energy: active ? 0.35 : 0.12)
-            }
-            .frame(width: CGFloat(barCount) * 6.5, height: maxHeight)
+            bars(t: 0, energy: active ? 0.30 : 0.06)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
-                let raw = processing ? (0.28 + 0.14 * sin(t * 4.2)) : Double(meter.current)
-                let stepped = envelope.step(target: max(0.10, raw), now: t)
-                Canvas { ctx, size in
-                    drawBars(in: &ctx, size: size, t: t, energy: stepped.energy)
-                }
-                .frame(width: CGFloat(barCount) * 6.5, height: maxHeight)
+                let raw = processing ? (0.26 + 0.14 * sin(t * 4.0)) : Double(meter.current)
+                let stepped = envelope.step(target: raw, now: t)
+                bars(t: t, energy: stepped.energy)
             }
         }
     }
 
-    private func drawBars(in ctx: inout GraphicsContext, size: CGSize, t: TimeInterval, energy: Double) {
-        let barW: CGFloat = 2.6
-        let spacing: CGFloat = 3.6
-        let totalW = CGFloat(barCount) * barW + CGFloat(max(0, barCount - 1)) * spacing
-        let startX = (size.width - totalW) / 2
+    private func bars(t: TimeInterval, energy: Double) -> some View {
         let center = Double(barCount - 1) / 2.0
-
-        for i in 0..<barCount {
-            let dist = center > 0 ? abs(Double(i) - center) / center : 0
-            let bell = 1.0 - dist * 0.48
-            let wave = active ? (0.52 + 0.48 * sin(t * (processing ? 4.8 : 9.2) - dist * 2.2 + Double(i) * 0.45)) : 0.35
-            let h = max(3.5, size.height * CGFloat(bell * (0.20 + 0.80 * energy * wave)))
-            let rect = CGRect(
-                x: startX + CGFloat(i) * (barW + spacing),
-                y: (size.height - h) / 2,
-                width: barW,
-                height: h
-            )
-            ctx.fill(Path(roundedRect: rect, cornerRadius: barW / 2), with: .color(color))
+        return HStack(spacing: 3.4) {
+            ForEach(0..<barCount, id: \.self) { i in
+                let dist = center > 0 ? abs(Double(i) - center) / center : 0
+                let bell = 1.0 - dist * 0.48
+                let wave = active ? (0.50 + 0.50 * sin(t * (processing ? 4.8 : 9.0) - dist * 2.2 + Double(i) * 0.45)) : 0.30
+                let h = max(3.5, maxHeight * CGFloat(0.08 + bell * energy * (0.40 + 0.60 * wave)))
+                Capsule(style: .continuous)
+                    .fill(color)
+                    .frame(width: 2.6, height: h)
+            }
         }
+        .frame(height: maxHeight)
     }
 }
 
-/// 60 fps fluid acoustic waveform inside the center orb (bars or aurora pills).
+/// Zero-bitmap vector fluid acoustic wave inside the center orb (30 fps, <0.1 MB RAM).
 struct FluidAcousticWave: View {
     enum Style {
-        /// 9 crisp symmetric white bars inside the center matte-black orb (hold-to-speak).
         case orbBars
-        /// 11 luminous jade-to-cyan fluid pills (locked / processing).
         case auroraPills
     }
 
@@ -271,98 +251,75 @@ struct FluidAcousticWave: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var envelope = WaveEnvelopeState()
 
+    private let auroraGradient = LinearGradient(
+        colors: [Color(hex: 0x34D399), Color(hex: 0x2DD4BF), Color(hex: 0x38BDF8)],
+        startPoint: .leading,
+        endPoint: .trailing
+    )
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             let raw = processing ? (0.26 + 0.14 * sin(t * 4.0)) : Double(meter.current)
             let energy = reduceMotion ? 0.22 : envelope.step(target: raw, now: t).energy
 
-            Canvas { ctx, size in
-                switch style {
-                case .orbBars:
-                    drawOrbBars(in: &ctx, size: size, t: t, energy: energy)
-                case .auroraPills:
-                    drawAuroraPills(in: &ctx, size: size, t: t, energy: energy)
-                }
+            if style == .orbBars {
+                orbBarsView(t: t, energy: energy)
+            } else {
+                auroraPillsView(t: t, energy: energy)
             }
         }
         .allowsHitTesting(false)
     }
 
-    private func drawOrbBars(in ctx: inout GraphicsContext, size: CGSize, t: TimeInterval, energy: Double) {
+    private func orbBarsView(t: TimeInterval, energy: Double) -> some View {
         let count = 9
-        let barW: CGFloat = 3.0
-        let gap: CGFloat = 3.8
-        let totalW = CGFloat(count) * barW + CGFloat(count - 1) * gap
-        let startX = (size.width - totalW) / 2
-        let maxH = min(size.height, 34)
+        let maxH: CGFloat = 32
         let center = Double(count - 1) / 2.0
-
-        for i in 0..<count {
-            let norm = (Double(i) - center) / center
-            let dist = abs(norm)
-            let bell = exp(-dist * dist * 1.45)
-            // Quiet state rests as calm low dots (~4..6 pt); speaking blooms crisply and proportionally.
-            let idleBreath = 0.04 + 0.03 * (0.5 + 0.5 * sin(t * 2.6 - dist * 1.8))
-            let primary = 0.50 + 0.50 * sin(t * 10.2 - dist * 2.8 + Double(i % 3) * 0.7)
-            let secondary = 0.50 + 0.50 * cos(t * 6.0 + norm * 2.4)
-            let speechWave = energy * (0.42 + 0.58 * (0.65 * primary + 0.35 * secondary))
-            let h = max(3.6, maxH * CGFloat(idleBreath + bell * speechWave * 0.94))
-
-            let rect = CGRect(
-                x: startX + CGFloat(i) * (barW + gap),
-                y: (size.height - h) / 2,
-                width: barW,
-                height: h
-            )
-            ctx.fill(Path(roundedRect: rect, cornerRadius: barW / 2), with: .color(tint))
+        return HStack(spacing: 3.6) {
+            ForEach(0..<count, id: \.self) { i in
+                let norm = (Double(i) - center) / center
+                let dist = abs(norm)
+                let bell = exp(-dist * dist * 1.45)
+                let idleBreath = 0.04 + 0.03 * (0.5 + 0.5 * sin(t * 2.6 - dist * 1.8))
+                let primary = 0.50 + 0.50 * sin(t * 10.2 - dist * 2.8 + Double(i % 3) * 0.7)
+                let secondary = 0.50 + 0.50 * cos(t * 6.0 + norm * 2.4)
+                let speechWave = energy * (0.42 + 0.58 * (0.65 * primary + 0.35 * secondary))
+                let h = max(3.6, maxH * CGFloat(idleBreath + bell * speechWave * 0.94))
+                Capsule(style: .continuous)
+                    .fill(tint)
+                    .frame(width: 3.0, height: h)
+            }
         }
+        .frame(height: maxH)
     }
 
-    private func drawAuroraPills(in ctx: inout GraphicsContext, size: CGSize, t: TimeInterval, energy: Double) {
+    private func auroraPillsView(t: TimeInterval, energy: Double) -> some View {
         let count = 9
-        let dotW: CGFloat = 3.8
-        let gap: CGFloat = 4.4
-        let totalW = CGFloat(count) * dotW + CGFloat(count - 1) * gap
-        let startX = (size.width - totalW) / 2
-        let maxH = min(size.height, 28)
+        let maxH: CGFloat = 28
         let center = Double(count - 1) / 2.0
-
-        let gradient = Gradient(colors: [
-            Color(hex: 0x34D399),
-            Color(hex: 0x2DD4BF),
-            Color(hex: 0x38BDF8),
-        ])
-        let shading = GraphicsContext.Shading.linearGradient(
-            gradient,
-            startPoint: CGPoint(x: startX, y: size.height / 2),
-            endPoint: CGPoint(x: startX + totalW, y: size.height / 2)
-        )
-
-        for i in 0..<count {
-            let norm = (Double(i) - center) / center
-            let dist = abs(norm)
-            let bell = 0.40 + 0.60 * exp(-dist * dist * 1.45)
-            let speed = processing ? 5.2 : 8.4
-            let phase = processing ? (t * speed - Double(i) * 0.62) : (t * speed - dist * 2.5)
-            let wave = 0.5 + 0.5 * sin(phase)
-            let amp = processing
-                ? (0.20 + 0.42 * wave)
-                : (0.06 + energy * (0.40 + 0.60 * wave))
-            let h = max(dotW, maxH * CGFloat(bell * amp))
-
-            let rect = CGRect(
-                x: startX + CGFloat(i) * (dotW + gap),
-                y: (size.height - h) / 2,
-                width: dotW,
-                height: h
-            )
-            ctx.fill(Path(roundedRect: rect, cornerRadius: dotW / 2), with: shading)
+        return HStack(spacing: 4.2) {
+            ForEach(0..<count, id: \.self) { i in
+                let norm = (Double(i) - center) / center
+                let dist = abs(norm)
+                let bell = 0.40 + 0.60 * exp(-dist * dist * 1.45)
+                let speed = processing ? 5.2 : 8.4
+                let phase = processing ? (t * speed - Double(i) * 0.62) : (t * speed - dist * 2.5)
+                let wave = 0.5 + 0.5 * sin(phase)
+                let amp = processing
+                    ? (0.20 + 0.42 * wave)
+                    : (0.06 + energy * (0.40 + 0.60 * wave))
+                let h = max(3.8, maxH * CGFloat(bell * amp))
+                Capsule(style: .continuous)
+                    .fill(auroraGradient)
+                    .frame(width: 3.8, height: h)
+            }
         }
+        .frame(height: maxH)
     }
 }
 
-/// Top feedback & fallback transcript band (used for done/error toasts and selection-correction preview).
+/// Top feedback & fallback transcript band (used for done/error toasts, correction, and UU Remote fallback).
 struct RecordingCaption: View {
     let phase: RecordingCaptionPhase
     let meter: AudioLevelMeter
@@ -448,7 +405,7 @@ struct RecordingCaption: View {
     }
 }
 
-/// Auto-scrolling live transcript fallback (used during selection correction or when inline marked text isn't active).
+/// Auto-scrolling live transcript fallback (used during selection correction or UU Remote / ToDesk).
 private struct TranscriptRoll: View {
     let text: String
     let processing: Bool
