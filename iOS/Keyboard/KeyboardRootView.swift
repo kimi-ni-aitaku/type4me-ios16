@@ -1,8 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Native-harmonized Acoustic Palette blending Typeless restraint with
-/// WeChat Keyboard × NetEase Bage fluid arc-stage ergonomics.
+/// Native-harmonized Center-Anchored Acoustic Keyboard Palette.
 /// Root backdrop is strictly `Color.clear` so iOS 16's native keyboard plate
 /// blends seamlessly into the bottom Globe bar with zero color seam.
 struct KBPalette {
@@ -12,36 +11,23 @@ struct KBPalette {
     var menuSurface: Color { isDark ? Color(hex: 0x2C2C2E) : Color(hex: 0xFFFFFF) }
     var functionKey: Color { isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08) }
     var ghostCircle: Color { isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06) }
+    var elevatedCircle: Color { isDark ? Color(hex: 0x2A2B30).opacity(0.92) : Color.white.opacity(0.92) }
     var ink: Color { isDark ? Color(hex: 0xF5F5F7) : Color(hex: 0x111214) }
     var secondary: Color { isDark ? Color.white.opacity(0.62) : Color.black.opacity(0.50) }
     var hairline: Color { isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.07) }
     var hairlineStrong: Color { isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.13) }
     var keyShadow: Color { isDark ? Color.black.opacity(0.36) : Color.black.opacity(0.14) }
 
-    /// Matte-black Zen Acoustic idle circle (light) / elevated obsidian circle (dark).
-    var orbFill: Color { isDark ? Color(hex: 0x222226) : Color(hex: 0x111214) }
+    /// Signature center acoustic orb (calm matte obsidian).
+    var orbFill: Color { isDark ? Color(hex: 0x1E1F24) : Color(hex: 0x111214) }
     var orbRing: Color { isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.09) }
     var orbIcon: Color { .white }
-
-    /// Bottom curved acoustic dome surface (matching WeChat Keyboard's soft rising horizon).
-    var domeFill: Color { isDark ? Color(hex: 0x232428) : Color.white.opacity(0.96) }
-    var domeRim: Color { isDark ? Color.white.opacity(0.14) : Color.white }
-    var domeWave: Color { isDark ? Color(hex: 0xF5F5F7) : Color(hex: 0x111214) }
-
-    /// Tilted ergonomic wing pills (`取消` / `锁定`).
-    var wingFill: Color { isDark ? Color(hex: 0x2C2D32).opacity(0.94) : Color.white.opacity(0.94) }
 
     var pillFill: Color { isDark ? Color(hex: 0xF5F5F7) : Color(hex: 0x111214) }
     var pillForeground: Color { isDark ? Color(hex: 0x111214) : Color(hex: 0xFFFFFF) }
     var lockTint: Color { isDark ? Color(hex: 0x34D399) : Color(hex: 0x16A34A) }
     var cancelTint: Color { isDark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626) }
-
-    /// Subtle ambient stage glow colors.
-    var warmAura: Color { isDark ? Color(hex: 0x6366F1).opacity(0.22) : Color(hex: 0xF5D08A).opacity(0.38) }
-    var auroraJade: Color { isDark ? Color(hex: 0x2DD4BF).opacity(0.24) : Color(hex: 0x5EEAD4).opacity(0.34) }
-    var auroraCyan: Color { isDark ? Color(hex: 0x38BDF8).opacity(0.18) : Color(hex: 0x7DD3FC).opacity(0.26) }
-    var cancelAura: Color { isDark ? Color(hex: 0xF87171).opacity(0.26) : Color(hex: 0xFCA5A5).opacity(0.36) }
-    var lockAura: Color { isDark ? Color(hex: 0x34D399).opacity(0.26) : Color(hex: 0x6EE7B7).opacity(0.36) }
+    var auroraTint: Color { isDark ? Color(hex: 0x2DD4BF) : Color(hex: 0x14B8A6) }
 
     init(scheme: ColorScheme, appearance: UIKeyboardAppearance) {
         switch appearance {
@@ -49,25 +35,6 @@ struct KBPalette {
         case .light: isDark = false
         default: isDark = (scheme == .dark)
         }
-    }
-}
-
-/// Soft horizon dome shape rising smoothly from the bottom edge of the keyboard.
-private struct AcousticDomeShape: Shape {
-    var archHeight: CGFloat = 34
-
-    func path(in rect: CGRect) -> Path {
-        var p = Path()
-        let curveY = min(archHeight, rect.height * 0.42)
-        p.move(to: CGPoint(x: rect.minX - 18, y: rect.maxY + 8))
-        p.addLine(to: CGPoint(x: rect.minX - 18, y: rect.minY + curveY))
-        p.addQuadCurve(
-            to: CGPoint(x: rect.maxX + 18, y: rect.minY + curveY),
-            control: CGPoint(x: rect.midX, y: rect.minY - curveY * 0.55)
-        )
-        p.addLine(to: CGPoint(x: rect.maxX + 18, y: rect.maxY + 8))
-        p.closeSubpath()
-        return p
     }
 }
 
@@ -81,69 +48,102 @@ struct KeyboardRootView: View {
 
     private var isIdle: Bool { model.phase == .idle }
 
+    private var auroraMood: LivingAuroraField.Mood {
+        switch model.phase {
+        case .recording(locked: false):
+            switch model.holdZone {
+            case .cancel: return .cancel
+            case .lock: return .lock
+            case .none: return .holding
+            }
+        case .recording(locked: true):
+            return .locked
+        case .processing:
+            return .processing
+        case .idle:
+            return .holding
+        }
+    }
+
     var body: some View {
         ZStack {
-            // 1. Ambient aurora / champagne radial glow during active speech & processing
+            // 1. Voice-reactive 60 fps Living Aurora & Concentric Acoustic Ripples
+            //    Originates directly from the center orb where the user's thumb rests!
             if !isIdle && model.hasFullAccess {
-                StageAmbientAura(model: model, palette: palette)
-                    .transition(.opacity)
+                LivingAuroraField(
+                    meter: model.meter,
+                    mood: auroraMood,
+                    isDark: palette.isDark,
+                    orbCenterYRatio: model.isCompactHeight ? 0.46 : 0.48
+                )
+                .transition(.opacity)
             }
 
-            if model.hasFullAccess {
-                // 2. Idle keyboard layout (fades out cleanly while recording; stays mounted so layout never jumps)
-                VStack(spacing: 0) {
-                    idleTopBar
-                        .frame(height: model.isCompactHeight ? 42 : 48)
-                    idleSideControlsStage
+            VStack(spacing: 0) {
+                if model.hasFullAccess {
+                    topBar
+                        .frame(height: topBarHeight)
+                    micStage
                         .frame(maxHeight: .infinity)
-                    bottomRow
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 6)
-                }
-                .opacity(isIdle ? 1 : 0)
-                .allowsHitTesting(isIdle)
-
-                // 3. Active WeChat × Bage Arc Recording / Locked / Processing Stage
-                if !isIdle {
-                    ActiveAcousticStage(model: model, palette: palette)
-                        .transition(.opacity)
+                } else {
+                    fullAccessNotice
+                        .frame(maxHeight: .infinity)
                 }
 
-                // 4. Persistent gesture-owning mic button (NEVER unmounted across .idle -> .recording
-                //    so continuous press-hold-slide-release NEVER breaks on iOS 16!)
-                PersistentMicGestureHost(model: model, palette: palette)
-            } else {
-                VStack(spacing: 0) {
-                    fullAccessNotice.frame(maxHeight: .infinity)
-                    bottomRow
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 6)
-                }
+                bottomRow
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+                    .opacity(isIdle ? 1 : 0)
+                    .allowsHitTesting(isIdle)
+                    .animation(.easeOut(duration: 0.16), value: isIdle)
             }
 
-            // 5. Inline Quick-Translate Language Overlay
             if model.showsTranslatePicker && isIdle {
                 TranslateLanguageOverlay(model: model, palette: palette)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
-        .animation(.easeOut(duration: 0.18), value: model.phase)
+        .animation(.easeOut(duration: 0.20), value: model.phase)
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: model.showsTranslatePicker)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
         .id(model.language)
     }
 
-    // MARK: - Idle Top Bar
+    private var topBarHeight: CGFloat {
+        if model.isCorrecting && !isIdle {
+            return model.isCompactHeight ? 48 : 60
+        }
+        return model.isCompactHeight ? 42 : 48
+    }
+
+    // MARK: - Top Bar (Clean Status Pill When Streaming Inline at Cursor!)
 
     @ViewBuilder
-    private var idleTopBar: some View {
-        if let notice = model.notice {
+    private var topBar: some View {
+        if !isIdle {
+            if model.isCorrecting {
+                // Selection correction cannot overwrite selected text inline, so show preview here
+                RecordingCaption(
+                    phase: correctionCaptionPhase,
+                    meter: model.meter,
+                    inkColor: palette.ink,
+                    secondaryColor: palette.secondary
+                )
+                .transition(.opacity)
+            } else {
+                // Speech streams directly at the cursor inside the target app — keep top clean & whisper-quiet!
+                liveStatusPill
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
+        } else if let notice = model.notice {
             switch notice.kind {
             case .success:
                 RecordingCaption(phase: .done(message: notice.text), meter: model.meter, inkColor: palette.ink, secondaryColor: palette.secondary)
+                    .transition(.opacity)
             case .error:
                 RecordingCaption(phase: .error(message: notice.text), meter: model.meter, inkColor: palette.ink, secondaryColor: palette.secondary)
+                    .transition(.opacity)
             case .info:
                 Text(notice.text)
                     .font(.system(size: 13.5, weight: .medium))
@@ -151,9 +151,11 @@ struct KeyboardRootView: View {
                     .padding(.horizontal, 14)
                     .frame(height: 30)
                     .background(palette.ghostCircle, in: Capsule())
+                    .transition(.opacity)
             }
         } else if model.correction == .none, let text = model.clipboardSuggestion {
             clipboardBar(text)
+                .transition(.opacity)
         } else {
             HStack(spacing: 4) {
                 CircleIconButton(systemImage: "keyboard.chevron.compact.down", palette: palette, label: L("收起键盘", "Hide keyboard")) {
@@ -181,6 +183,64 @@ struct KeyboardRootView: View {
                 .accessibilityLabel(L("打开 Type4Me 设置", "Open Type4Me Settings"))
             }
             .padding(.horizontal, 10)
+            .transition(.opacity)
+        }
+    }
+
+    private var liveStatusPill: some View {
+        let dotColor: Color = {
+            if model.phase == .processing { return palette.auroraTint }
+            if model.holdZone == .cancel { return palette.cancelTint }
+            if model.holdZone == .lock { return palette.lockTint }
+            return palette.auroraTint
+        }()
+
+        let statusText: String = {
+            if model.phase == .processing {
+                return model.processingLabel
+            }
+            if model.holdZone == .cancel {
+                return L("松手取消本次语音", "Release to cancel")
+            }
+            if model.holdZone == .lock {
+                return L("松手锁定 · 解放双手", "Release to lock hands-free")
+            }
+            if model.mode.kind == .translation {
+                return L("实时输入 · 译为\(model.translationTarget.displayName)", "Live · Translate → \(model.translationTarget.displayName)")
+            }
+            if model.mode.kind == .agentMode && model.liveText.isEmpty {
+                return L("描述要写的内容…", "Describe what to write…")
+            }
+            return model.isStreamingInline
+                ? L("\(model.mode.title) · 实时输入中", "\(model.mode.title) · Streaming live")
+                : L("\(model.mode.title) · 正在倾听", "\(model.mode.title) · Listening")
+        }()
+
+        return HStack(spacing: 7) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Text(statusText)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(model.holdZone == .cancel ? palette.cancelTint : palette.ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 30)
+        .background(palette.elevatedCircle, in: Capsule())
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.06), radius: 8, y: 2)
+        .animation(.easeOut(duration: 0.14), value: model.holdZone)
+        .animation(.easeOut(duration: 0.14), value: model.isStreamingInline)
+    }
+
+    private var correctionCaptionPhase: RecordingCaptionPhase {
+        switch model.phase {
+        case .recording(let locked):
+            return .recording(text: model.liveText, locked: locked)
+        case .processing:
+            return .processing(text: model.liveText, label: model.processingLabel)
+        case .idle:
+            return .recording(text: "", locked: false)
         }
     }
 
@@ -215,57 +275,117 @@ struct KeyboardRootView: View {
         .padding(.horizontal, 10)
     }
 
-    // MARK: - Idle Flanking Side Controls + Caption
+    // MARK: - Center-Anchored Living Acoustic Stage (Zero Anchor Jump!)
 
-    private var idleSideControlsStage: some View {
-        let orbHeight: CGFloat = model.isCompactHeight ? 66 : 84
-        return VStack(spacing: model.isCompactHeight ? 4 : 6) {
+    private var micStage: some View {
+        VStack(spacing: model.isCompactHeight ? 4 : 8) {
             HStack(alignment: .center) {
-                if model.canRedo {
-                    SideActionKey(
-                        systemImage: "arrow.uturn.forward",
-                        title: L("重做", "Redo"),
-                        enabled: isIdle,
-                        palette: palette
-                    ) { model.redoUndoneInsertion() }
-                } else {
-                    SideActionKey(
-                        systemImage: "arrow.uturn.backward",
-                        title: L("撤销", "Undo"),
-                        enabled: model.canUndo && isIdle,
-                        palette: palette
-                    ) { model.undoLastInsertion() }
-                }
-
+                leadingSideControl
                 Spacer()
-                Color.clear.frame(width: orbHeight + 16, height: orbHeight + 8)
+                LivingCenterAcousticOrb(model: model, palette: palette)
                 Spacer()
-
-                DeleteSideKey(model: model, palette: palette, enabled: isIdle)
+                trailingSideControl
             }
             .padding(.horizontal, 22)
 
-            Text(idleCaption)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(palette.secondary)
+            Text(micCaption)
+                .font(.system(size: 12.5, weight: model.holdZone == .none ? .medium : .semibold))
+                .foregroundStyle(
+                    model.holdZone == .cancel ? palette.cancelTint :
+                    (model.holdZone == .lock ? palette.lockTint : palette.secondary)
+                )
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
+                .contentTransition(.opacity)
+                .animation(.easeOut(duration: 0.14), value: model.holdZone)
         }
     }
 
-    private var idleCaption: String {
-        switch model.liveness {
-        case .ready:
-            switch model.correction {
-            case .armed: return L("按住说出正确内容", "Hold and speak correction")
-            case .corrected: return L("还不对？按住再说一次", "Hold again to retry")
+    @ViewBuilder
+    private var leadingSideControl: some View {
+        if case .recording = model.phase {
+            SideActionOrb(
+                systemImage: "xmark",
+                title: L("取消", "Cancel"),
+                activeTint: palette.cancelTint,
+                pull: max(0, -model.holdPull),
+                armed: model.holdZone == .cancel,
+                elevated: true,
+                palette: palette
+            ) { model.cancelFromKey() }
+        } else if model.canRedo {
+            SideActionOrb(
+                systemImage: "arrow.uturn.forward",
+                title: L("重做", "Redo"),
+                enabled: isIdle,
+                palette: palette
+            ) { model.redoUndoneInsertion() }
+        } else {
+            SideActionOrb(
+                systemImage: "arrow.uturn.backward",
+                title: L("撤销", "Undo"),
+                enabled: model.canUndo && isIdle,
+                palette: palette
+            ) { model.undoLastInsertion() }
+        }
+    }
+
+    @ViewBuilder
+    private var trailingSideControl: some View {
+        switch model.phase {
+        case .recording(locked: false):
+            SideActionOrb(
+                systemImage: "lock.fill",
+                title: L("锁定", "Lock"),
+                activeTint: palette.lockTint,
+                pull: max(0, model.holdPull),
+                armed: model.holdZone == .lock,
+                elevated: true,
+                palette: palette
+            ) { model.lockFromKey() }
+        case .recording(locked: true):
+            SideActionOrb(
+                systemImage: "checkmark",
+                title: L("完成", "Done"),
+                activeTint: palette.lockTint,
+                armed: true,
+                elevated: true,
+                palette: palette
+            ) { model.finishFromKey() }
+        default:
+            DeleteSideKey(model: model, palette: palette, enabled: isIdle)
+        }
+    }
+
+    private var micCaption: String {
+        switch model.phase {
+        case .recording(locked: true):
+            return L("轻点中央圆钮或右侧完成", "Tap orb or Done to finish")
+        case .recording:
+            switch model.holdZone {
+            case .cancel: return L("松手取消", "Release to cancel")
+            case .lock: return L("松手锁定", "Release to lock")
             case .none:
-                return model.mode.kind == .translation
-                    ? L("按住口述 · 再点「翻译」切语种", "Hold to translate · Tap mode to switch language")
-                    : L("按住说话 · 轻点锁定", "Hold to talk · Tap to lock")
+                return model.isCorrecting
+                    ? L("← 取消 · 松手纠正 · 锁定 →", "← Cancel · Release to fix · Lock →")
+                    : L("← 取消 · 松手结束 · 锁定 →", "← Cancel · Release · Lock →")
             }
-        case .checking: return L("正在连接 Type4Me…", "Connecting to Type4Me…")
-        case .needsApp: return L("点一下开启后台语音会话", "Tap to arm Type4Me")
+        case .processing:
+            return model.processingLabel
+        case .idle:
+            switch model.liveness {
+            case .ready:
+                switch model.correction {
+                case .armed: return L("按住说出正确内容", "Hold and speak correction")
+                case .corrected: return L("还不对？按住再说一次", "Hold again to retry")
+                case .none:
+                    return model.mode.kind == .translation
+                        ? L("按住说话 · 再点「翻译」切语种", "Hold to translate · Tap mode to switch")
+                        : L("按住说话 · 轻点锁定", "Hold to speak · Tap to lock")
+                }
+            case .checking: return L("正在连接 Type4Me…", "Connecting to Type4Me…")
+            case .needsApp: return L("点一下开启后台语音会话", "Tap to arm Type4Me")
+            }
         }
     }
 
@@ -304,351 +424,133 @@ struct KeyboardRootView: View {
     }
 }
 
-// MARK: - Ambient Radial Glow (WeChat Keyboard Aurora / Warm Champagne)
+// MARK: - Center-Anchored Living Acoustic Orb (Voice-Reactive Breathing + Luminous Rim)
 
-private struct StageAmbientAura: View {
+private struct LivingCenterAcousticOrb: View {
     @ObservedObject var model: KeyboardModel
     let palette: KBPalette
 
-    private var primaryGlow: Color {
-        switch model.phase {
-        case .recording(locked: false):
-            switch model.holdZone {
-            case .cancel: return palette.cancelAura
-            case .lock: return palette.lockAura
-            case .none: return palette.warmAura
-            }
-        case .recording(locked: true), .processing:
-            return palette.auroraJade
-        case .idle:
-            return .clear
-        }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var isTouching = false
+    @State private var pressed = false
+    @State private var pressStartedAt: Date?
+    @State private var dragX: CGFloat = 0
+
+    private static let slideThreshold: CGFloat = 64
+    private static let maxShift: CGFloat = 20
+    private static let tapLockWindow: TimeInterval = 0.28
+
+    private var baseDiameter: CGFloat { model.isCompactHeight ? 66 : 86 }
+    private var diameter: CGFloat { isActive ? baseDiameter + 8 : baseDiameter }
+
+    private var isRecording: Bool {
+        if case .recording = model.phase { return true }
+        return false
     }
 
-    private var secondaryGlow: Color {
-        switch model.phase {
-        case .recording(locked: true), .processing:
-            return palette.auroraCyan
-        default:
-            return primaryGlow.opacity(0.45)
-        }
+    private var isLocked: Bool { model.phase == .recording(locked: true) }
+    private var isProcessing: Bool { model.phase == .processing }
+    private var isActive: Bool { isRecording || isProcessing }
+    private var isNeedsApp: Bool { model.phase == .idle && model.liveness == .needsApp }
+
+    private var fillColor: Color {
+        if model.holdZone == .cancel { return palette.cancelTint }
+        if model.holdZone == .lock { return palette.lockTint }
+        if isNeedsApp { return palette.ghostCircle }
+        return palette.orbFill
     }
 
     var body: some View {
         ZStack {
-            RadialGradient(
-                colors: [primaryGlow, primaryGlow.opacity(0.35), .clear],
-                center: UnitPoint(x: 0.42, y: 0.78),
-                startRadius: 12,
-                endRadius: 230
-            )
-            RadialGradient(
-                colors: [secondaryGlow, .clear],
-                center: UnitPoint(x: 0.72, y: 0.72),
-                startRadius: 10,
-                endRadius: 200
-            )
-        }
-        .animation(.easeInOut(duration: 0.24), value: model.holdZone)
-        .animation(.easeInOut(duration: 0.28), value: model.phase)
-        .allowsHitTesting(false)
-    }
-}
-
-// MARK: - Active Acoustic Stage (Hold Arc Wings + Locked Aurora Wave + Bottom Dome)
-
-private struct ActiveAcousticStage: View {
-    @ObservedObject var model: KeyboardModel
-    let palette: KBPalette
-
-    private var isHoldRecording: Bool { model.phase == .recording(locked: false) }
-    private var isLockedRecording: Bool { model.phase == .recording(locked: true) }
-    private var isProcessing: Bool { model.phase == .processing }
-
-    private var captionPhase: RecordingCaptionPhase {
-        switch model.phase {
-        case .recording(let locked):
-            if model.liveText.isEmpty && model.mode.kind == .agentMode {
-                return .recording(text: L("描述要写的内容…", "Describe what to write…"), locked: locked)
-            }
-            return .recording(text: model.liveText, locked: locked)
-        case .processing:
-            return .processing(text: model.liveText, label: model.processingLabel)
-        case .idle:
-            return .recording(text: "", locked: false)
-        }
-    }
-
-    private var domeCaption: String {
-        if isProcessing {
-            return model.liveText.isEmpty ? model.processingLabel : model.processingLabel
-        }
-        if isLockedRecording {
-            return L("轻触结束", "Tap to finish")
-        }
-        switch model.holdZone {
-        case .cancel: return L("松手取消", "Release to cancel")
-        case .lock: return L("松手锁定", "Release to lock")
-        case .none:
-            return model.isCorrecting ? L("松手纠正", "Release to fix") : L("松手结束", "Release to finish")
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // 1. Generous top transcript band (68pt portrait / 52pt compact) — NEVER clips bottom line
-            ZStack(alignment: .topLeading) {
-                RecordingCaption(
-                    phase: captionPhase,
+            // Voice-reactive outer breathing rim & luminous glow ring
+            if isActive && !reduceMotion {
+                VoiceReactiveOrbAura(
                     meter: model.meter,
-                    inkColor: palette.ink,
-                    secondaryColor: palette.secondary
+                    processing: isProcessing,
+                    cancelArmed: model.holdZone == .cancel,
+                    lockArmed: model.holdZone == .lock,
+                    baseDiameter: diameter,
+                    palette: palette
+                )
+            } else if !isNeedsApp {
+                Circle()
+                    .stroke(palette.orbRing, lineWidth: 5)
+                    .frame(width: diameter + 6, height: diameter + 6)
+            }
+
+            // Core orb body — stays anchored right under the user's thumb!
+            Circle()
+                .fill(fillColor)
+                .frame(width: diameter, height: diameter)
+                .overlay(
+                    Circle().strokeBorder(
+                        isActive
+                            ? Color.white.opacity(0.24)
+                            : (isNeedsApp ? palette.hairlineStrong : Color.white.opacity(palette.isDark ? 0.16 : 0.06)),
+                        lineWidth: isActive ? 1.2 : (isNeedsApp ? 1.25 : 0.75)
+                    )
+                )
+                .shadow(
+                    color: (model.holdZone == .cancel ? palette.cancelTint : (isActive ? palette.auroraTint : Color.black))
+                        .opacity(isActive ? 0.34 : (palette.isDark ? 0.36 : 0.18)),
+                    radius: isActive ? 18 : 12,
+                    y: isActive ? 2 : 4
                 )
 
-                // Compact cancel button in top-left while locked hands-free
-                if isLockedRecording {
-                    Button { model.cancelFromKey() } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.secondary)
-                            .frame(width: 30, height: 30)
-                            .background(palette.ghostCircle, in: Circle())
-                    }
-                    .buttonStyle(KeyPressStyle(feedback: .modifier))
-                    .padding(.leading, 12)
-                    .padding(.top, 8)
-                    .accessibilityLabel(L("取消录音", "Cancel recording"))
-                }
-            }
-            .frame(height: model.isCompactHeight ? 50 : 72)
-
-            // 2. Mid stage: Hold -> Ergonomic Tilted Wing Pills (like WeChat 0_IMG_5274)
-            //               Locked / Processing -> Luminous 13-Pill Aurora Wave (like WeChat 1_IMG_5273)
-            ZStack {
-                if isHoldRecording {
-                    holdWingControls
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-                } else {
-                    FluidAcousticWave(
-                        meter: model.meter,
-                        style: .auroraPills,
-                        processing: isProcessing,
-                        isDark: palette.isDark
-                    )
-                    .frame(height: 36)
-                    .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            // 3. Bottom Curved Acoustic Dome rising seamlessly from the bottom edge
-            bottomDome
-                .frame(height: model.isCompactHeight ? 72 : 96)
-        }
-        .animation(.spring(response: 0.28, dampingFraction: 0.84), value: model.phase)
-    }
-
-    private var holdWingControls: some View {
-        let cancelPull = max(0, -model.holdPull)
-        let lockPull = max(0, model.holdPull)
-        let cancelArmed = model.holdZone == .cancel
-        let lockArmed = model.holdZone == .lock
-
-        return HStack(spacing: 24) {
-            TiltedWingPill(
-                title: L("取消", "Cancel"),
-                symbol: "xmark",
-                angle: -10,
-                armed: cancelArmed,
-                pull: cancelPull,
-                activeTint: palette.cancelTint,
-                palette: palette
-            )
-            TiltedWingPill(
-                title: L("锁定", "Lock"),
-                symbol: "lock.fill",
-                angle: 10,
-                armed: lockArmed,
-                pull: lockPull,
-                activeTint: palette.lockTint,
-                palette: palette
-            )
-        }
-        .padding(.horizontal, 12)
-        .allowsHitTesting(false)
-    }
-
-    private var bottomDome: some View {
-        let domeShape = AcousticDomeShape(archHeight: model.isCompactHeight ? 22 : 30)
-        let domeTint: Color = {
-            if isHoldRecording && model.holdZone == .cancel { return palette.cancelTint }
-            return palette.domeFill
-        }()
-        let barColor: Color = {
-            if isHoldRecording && model.holdZone == .cancel { return .white }
-            return palette.domeWave
-        }()
-
-        return ZStack(alignment: .center) {
-            domeShape
-                .fill(domeTint)
-                .overlay(domeShape.stroke(palette.domeRim, lineWidth: 0.75))
-                .shadow(color: Color.black.opacity(palette.isDark ? 0.30 : 0.08), radius: 14, y: -3)
-
-            VStack(spacing: model.isCompactHeight ? 3 : 6) {
-                if isHoldRecording {
-                    FluidAcousticWave(
-                        meter: model.meter,
-                        style: .domeBars,
-                        processing: false,
-                        tint: barColor,
-                        isDark: palette.isDark
-                    )
-                    .frame(height: model.isCompactHeight ? 24 : 32)
-                }
-
-                Text(domeCaption)
-                    .font(.system(size: isLockedRecording ? 15 : 12.5, weight: isLockedRecording ? .semibold : .medium))
-                    .foregroundStyle(isHoldRecording && model.holdZone == .cancel ? Color.white.opacity(0.92) : palette.secondary)
-                    .contentTransition(.opacity)
-            }
-            .padding(.top, model.isCompactHeight ? 6 : 12)
-        }
-        .contentShape(domeShape)
-        .onTapGesture {
-            if isLockedRecording {
-                model.finishFromKey()
-            }
-        }
-        .animation(.easeOut(duration: 0.16), value: model.holdZone)
-    }
-}
-
-private struct TiltedWingPill: View {
-    let title: String
-    let symbol: String
-    let angle: Double
-    let armed: Bool
-    let pull: CGFloat
-    let activeTint: Color
-    let palette: KBPalette
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: 13.5, weight: .semibold))
-            Text(title)
-                .font(.system(size: 15, weight: .semibold))
-        }
-        .foregroundStyle(armed ? Color.white : palette.ink)
-        .frame(maxWidth: .infinity)
-        .frame(height: 50)
-        .background(armed ? activeTint : palette.wingFill, in: Capsule())
-        .shadow(color: Color.black.opacity(palette.isDark ? 0.25 : 0.07), radius: 10, y: 3)
-        .scaleEffect(armed ? 1.07 : (1.0 + pull * 0.06))
-        .rotationEffect(.degrees(angle))
-        .animation(.spring(response: 0.22, dampingFraction: 0.78), value: armed)
-    }
-}
-
-// MARK: - Persistent Gesture Host (Zero Interruption Across Idle <-> Hold-Recording)
-
-private struct PersistentMicGestureHost: View {
-    @ObservedObject var model: KeyboardModel
-    let palette: KBPalette
-
-    @GestureState private var isTouching = false
-    @State private var pressed = false
-    @State private var pressStartedAt: Date?
-
-    private static let slideThreshold: CGFloat = 62
-    private static let tapLockWindow: TimeInterval = 0.28
-
-    private var isIdle: Bool { model.phase == .idle }
-    private var isHoldRecording: Bool { model.phase == .recording(locked: false) }
-    private var isNeedsApp: Bool { isIdle && model.liveness == .needsApp }
-    private var baseDiameter: CGFloat { model.isCompactHeight ? 66 : 84 }
-
-    var body: some View {
-        // Mirrors `idleSideControlsStage` geometry exactly so the center circle aligns
-        // pixel-for-pixel with Undo/Delete across all iPhone sizes & landscape mode,
-        // while staying mounted across `.idle -> .recording(locked: false)` so drag never drops.
-        VStack(spacing: 0) {
-            Spacer().frame(height: model.isCompactHeight ? 42 : 48)
-            VStack(spacing: model.isCompactHeight ? 4 : 6) {
-                ZStack {
-                    if isIdle {
-                        ZStack {
-                            if !isNeedsApp {
-                                Circle()
-                                    .stroke(palette.orbRing, lineWidth: 5)
-                                    .frame(width: baseDiameter + 6, height: baseDiameter + 6)
-                            }
-                            Circle()
-                                .fill(isNeedsApp ? palette.ghostCircle : palette.orbFill)
-                                .frame(width: baseDiameter, height: baseDiameter)
-                                .overlay(
-                                    Circle().strokeBorder(
-                                        isNeedsApp ? palette.hairlineStrong : Color.white.opacity(palette.isDark ? 0.16 : 0.06),
-                                        lineWidth: isNeedsApp ? 1.25 : 0.75
-                                    )
-                                )
-                                .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.16), radius: 12, y: 4)
-
-                            Image(systemName: isNeedsApp ? "mic" : (model.isCorrecting ? "pencil" : "mic.fill"))
-                                .font(.system(size: model.isCompactHeight ? 23 : 29, weight: .medium))
-                                .foregroundStyle(isNeedsApp ? palette.ink : palette.orbIcon)
-                                .t4SymbolReplace()
-                        }
-                        .scaleEffect(pressed ? 0.93 : 1)
-                        .animation(.easeOut(duration: 0.11), value: pressed)
-                        .transition(.scale(scale: 0.86).combined(with: .opacity))
-                    } else {
-                        Color.clear
-                            .frame(width: baseDiameter + 16, height: baseDiameter + 8)
-                    }
-                }
-                .frame(width: baseDiameter + 16, height: baseDiameter + 8)
-                .contentShape(Circle())
-                .allowsHitTesting(isIdle || isHoldRecording)
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .updating($isTouching) { _, state, _ in state = true }
-                        .onChanged { value in
-                            if !pressed {
-                                pressed = true
-                                pressStartedAt = Date()
-                                KeyFeedback.prepareCrossing()
-                                model.micPressed()
-                            }
-                            guard case .recording(locked: false) = model.phase else { return }
-                            let dx = value.translation.width
-                            let clamped = max(-1, min(1, dx / Self.slideThreshold))
-                            let zone: KeyboardModel.HoldZone = dx < -Self.slideThreshold ? .cancel : (dx > Self.slideThreshold ? .lock : .none)
-                            if zone != model.holdZone {
-                                KeyFeedback.playCrossing(entering: zone != .none)
-                                model.holdZone = zone
-                            }
-                            let stepped = (clamped * 10).rounded() / 10
-                            if stepped != model.holdPull { model.holdPull = stepped }
-                        }
-                        .onEnded { _ in finishGesture(cancelledBySystem: false) }
+            // 60 fps fluid voice wave inside the orb
+            if isRecording || isProcessing {
+                FluidAcousticWave(
+                    meter: model.meter,
+                    style: (isLocked || isProcessing) ? .auroraPills : .orbBars,
+                    processing: isProcessing,
+                    tint: .white,
+                    isDark: palette.isDark
                 )
-                .t4OnChange(of: isTouching) { was, now in
-                    guard was, !now else { return }
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(50))
-                        if !isTouching, pressed { finishGesture(cancelledBySystem: true) }
-                    }
-                }
-
-                Text(" ")
-                    .font(.system(size: 12))
-                    .opacity(0)
-                    .allowsHitTesting(false)
+                .frame(width: diameter - 20, height: 34)
+            } else {
+                Image(systemName: isNeedsApp ? "mic" : (model.isCorrecting ? "pencil" : "mic.fill"))
+                    .font(.system(size: model.isCompactHeight ? 23 : 29, weight: .medium))
+                    .foregroundStyle(isNeedsApp ? palette.ink : palette.orbIcon)
+                    .t4SymbolReplace()
             }
-            .frame(maxHeight: .infinity)
-            Spacer().frame(height: (model.isCompactHeight ? 36 : 43) + 6)
+        }
+        .frame(width: baseDiameter + 28, height: baseDiameter + 20)
+        .scaleEffect(pressed && !isActive ? 0.94 : 1)
+        .offset(x: dragX)
+        .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isActive)
+        .animation(.spring(response: 0.20, dampingFraction: 0.82), value: dragX)
+        .animation(.easeOut(duration: 0.12), value: pressed)
+        .contentShape(Circle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .updating($isTouching) { _, state, _ in state = true }
+                .onChanged { value in
+                    if !pressed {
+                        pressed = true
+                        pressStartedAt = Date()
+                        KeyFeedback.prepareCrossing()
+                        model.micPressed()
+                    }
+                    guard case .recording(locked: false) = model.phase else { return }
+                    let dx = value.translation.width
+                    let clamped = max(-1, min(1, dx / Self.slideThreshold))
+                    dragX = clamped * Self.maxShift
+                    let zone: KeyboardModel.HoldZone = dx < -Self.slideThreshold ? .cancel : (dx > Self.slideThreshold ? .lock : .none)
+                    if zone != model.holdZone {
+                        KeyFeedback.playCrossing(entering: zone != .none)
+                        model.holdZone = zone
+                    }
+                    let stepped = (clamped * 10).rounded() / 10
+                    if stepped != model.holdPull { model.holdPull = stepped }
+                }
+                .onEnded { _ in finishGesture(cancelledBySystem: false) }
+        )
+        .t4OnChange(of: isTouching) { was, now in
+            guard was, !now else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(50))
+                if !isTouching, pressed { finishGesture(cancelledBySystem: true) }
+            }
         }
         .accessibilityElement()
         .accessibilityLabel(L("语音输入", "Voice Dictation"))
@@ -661,6 +563,7 @@ private struct PersistentMicGestureHost: View {
         let zone = model.holdZone
         pressed = false
         pressStartedAt = nil
+        dragX = 0
         model.holdZone = .none
         model.holdPull = 0
         if cancelledBySystem {
@@ -668,6 +571,52 @@ private struct PersistentMicGestureHost: View {
         } else {
             model.micReleased(cancelled: zone == .cancel, locked: zone == .lock || quickTap)
         }
+    }
+}
+
+/// Dynamic voice-reactive breathing halo & orbital shimmer directly hugging the center orb.
+private struct VoiceReactiveOrbAura: View {
+    let meter: AudioLevelMeter
+    let processing: Bool
+    let cancelArmed: Bool
+    let lockArmed: Bool
+    let baseDiameter: CGFloat
+    let palette: KBPalette
+
+    @State private var env = WaveEnvelopeState()
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let raw = processing ? (0.30 + 0.16 * sin(t * 4.0)) : Double(meter.current)
+            let state = env.step(target: max(0.08, raw), now: t)
+
+            let haloSize = baseDiameter + 10 + CGFloat(state.energy) * 24
+            let rimColor: Color = cancelArmed ? palette.cancelTint : (lockArmed ? palette.lockTint : palette.auroraTint)
+
+            ZStack {
+                // Soft elastic breathing halo
+                Circle()
+                    .fill(rimColor.opacity(0.20 + state.energy * 0.24))
+                    .frame(width: haloSize, height: haloSize)
+
+                // Rotating luminous aurora rim (faster during processing, voice-driven while speaking)
+                Circle()
+                    .stroke(
+                        AngularGradient(
+                            colors: cancelArmed
+                                ? [palette.cancelTint, palette.cancelTint.opacity(0.25), palette.cancelTint]
+                                : [Color(hex: 0x34D399), Color(hex: 0x38BDF8), Color(hex: 0x818CF8).opacity(0.55), Color(hex: 0x34D399)],
+                            center: .center,
+                            angle: .radians(t * (processing ? 3.2 : 1.6))
+                        ),
+                        lineWidth: processing ? 2.6 : (1.8 + CGFloat(state.energy) * 1.6)
+                    )
+                    .frame(width: baseDiameter + 7 + CGFloat(state.energy) * 6, height: baseDiameter + 7 + CGFloat(state.energy) * 6)
+                    .opacity(0.65 + state.energy * 0.35)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -836,12 +785,14 @@ private struct CorrectionChip: View {
     }
 }
 
-private struct SideActionKey: View {
+/// Flanking circular action orb aligned horizontally with the center mic button.
+private struct SideActionOrb: View {
     let systemImage: String
     let title: String
     var activeTint: Color? = nil
     var pull: CGFloat = 0
     var armed: Bool = false
+    var elevated: Bool = false
     var enabled: Bool = true
     let palette: KBPalette
     let action: () -> Void
@@ -849,16 +800,26 @@ private struct SideActionKey: View {
     var body: some View {
         let filled = armed && activeTint != nil
         Button(action: action) {
-            VStack(spacing: 3) {
+            VStack(spacing: 4) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(filled ? .white : (activeTint ?? palette.ink))
+                    .frame(width: 54, height: 54)
+                    .background(
+                        filled ? (activeTint ?? palette.pillFill) : (elevated ? palette.elevatedCircle : palette.ghostCircle),
+                        in: Circle()
+                    )
+                    .shadow(
+                        color: filled ? (activeTint ?? .black).opacity(0.30) : Color.black.opacity(elevated ? 0.08 : 0),
+                        radius: filled ? 10 : 6,
+                        y: 2
+                    )
                 Text(title)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 11, weight: filled ? .semibold : .medium))
+                    .foregroundStyle(filled ? (activeTint ?? palette.ink) : palette.secondary)
             }
-            .foregroundStyle(filled ? .white : (activeTint ?? palette.ink))
-            .frame(width: 56, height: 52)
-            .background(filled ? (activeTint ?? palette.pillFill) : palette.ghostCircle, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .scaleEffect(1 + pull * 0.10)
+            .scaleEffect(armed ? 1.12 : (1 + pull * 0.12))
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: armed)
         }
         .buttonStyle(KeyPressStyle(feedback: .modifier))
         .disabled(!enabled)
@@ -874,15 +835,16 @@ private struct DeleteSideKey: View {
     @State private var armedClear = false
 
     var body: some View {
-        VStack(spacing: 3) {
+        VStack(spacing: 4) {
             Image(systemName: armedClear ? "xmark" : "delete.left")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(armedClear ? .white : palette.ink)
+                .frame(width: 54, height: 54)
+                .background(armedClear ? palette.cancelTint : palette.ghostCircle, in: Circle())
             Text(armedClear ? L("清空", "Clear") : L("删除", "Delete"))
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11, weight: armedClear ? .semibold : .medium))
+                .foregroundStyle(armedClear ? palette.cancelTint : palette.secondary)
         }
-        .foregroundStyle(armedClear ? .white : palette.ink)
-        .frame(width: 56, height: 52)
-        .background(armedClear ? palette.cancelTint : palette.ghostCircle, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .opacity(enabled ? 1 : 0.32)
         .allowsHitTesting(enabled)
         .modifier(KeyRepeat(

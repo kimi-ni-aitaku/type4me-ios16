@@ -77,6 +77,12 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
         settings.vadSegmentDurationMs = 6000
         settings.contextHistoryLength = 50
         settings.shortRecordingFirstTextWaitMs = 3000
+        #if os(iOS)
+        // Low-latency live streaming on iPhone (matches Doubao / WeChat Keyboard responsiveness).
+        settings.enableAccelerateText = true
+        settings.accelerateScore = 15
+        settings.audioChunkMs = 60
+        #endif
         return settings
     }()
 

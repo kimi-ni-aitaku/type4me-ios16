@@ -64,8 +64,10 @@ final class KeyboardModel: ObservableObject {
     @Published var isCompactHeight = false
     @Published var translationTarget: TranslationLanguage = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
     @Published var showsTranslatePicker = false
+    /// True once live speech is streaming directly into the host field via `setMarkedText`.
+    @Published private(set) var isStreamingInline = false
 
-    /// Read directly at 30 fps by `InkWaveVisualizer` via `SharedTelemetryBus` (`mmap`).
+    /// Read directly at 60 fps by `LivingAuroraStage` / `FluidAcousticWave` via `SharedTelemetryBus` (`mmap`).
     let meter: AudioLevelMeter = {
         let m = AudioLevelMeter()
         m.readsSharedMemory = true
@@ -81,12 +83,16 @@ final class KeyboardModel: ObservableObject {
     private var requestID: UUID?
     private var startDocumentID: UUID?
     private var acknowledged = false
+    private var hasInlineMarkedText = false
+    private var inlineMarkedText = ""
+    private var replacedSelectionOnStart: String?
     private var correctionInFlight: (request: CorrectionRequest, again: Bool)?
     private var pendingHotword: String?
     private var foldTask: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var stateToken: DarwinNotifier.Token?
+    private var liveTextToken: DarwinNotifier.Token?
     private var configToken: DarwinNotifier.Token?
     private var lastHandledDoneRequestID: UUID?
 
@@ -96,6 +102,7 @@ final class KeyboardModel: ObservableObject {
 
     deinit {
         if let stateToken { DarwinNotifier.shared.remove(stateToken) }
+        if let liveTextToken { DarwinNotifier.shared.remove(liveTextToken) }
         if let configToken { DarwinNotifier.shared.remove(configToken) }
     }
 
@@ -125,6 +132,11 @@ final class KeyboardModel: ObservableObject {
                 Task { @MainActor in self?.stateDidChange() }
             }
         }
+        if liveTextToken == nil {
+            liveTextToken = DarwinNotifier.shared.observe(DarwinName.liveText) { [weak self] in
+                Task { @MainActor in self?.liveTextDidChange() }
+            }
+        }
         if configToken == nil {
             configToken = DarwinNotifier.shared.observe(DarwinName.configChanged) { [weak self] in
                 Task { @MainActor in self?.reloadSharedConfig() }
@@ -141,6 +153,7 @@ final class KeyboardModel: ObservableObject {
         pingTask?.cancel()
         TextEditEngine.ClipboardMemory.hiddenAt = Date()
         if case .recording = phase, let requestID {
+            clearInlineMarkedText(restoreSelection: true)
             _ = DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID))
             resetToIdle()
         }
@@ -302,6 +315,10 @@ final class KeyboardModel: ObservableObject {
         acknowledged = false
         startDocumentID = controller.proxy.documentIdentifier
         correctionInFlight = pendingCorrection()
+        replacedSelectionOnStart = correctionInFlight == nil ? controller.proxy.selectedText : nil
+        hasInlineMarkedText = false
+        inlineMarkedText = ""
+        isStreamingInline = false
         liveText = ""
         notice = nil
         phase = .recording(locked: false)
@@ -353,6 +370,7 @@ final class KeyboardModel: ObservableObject {
         watchdog = Task { [weak self] in
             try? await Task.sleep(for: .seconds(wait))
             guard !Task.isCancelled, let self, self.requestID == id else { return }
+            self.clearInlineMarkedText(restoreSelection: true)
             _ = DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: id))
             self.resetToIdle()
             self.show(L("处理超时，未收到结果", "Timed out waiting for result"), kind: .error)
@@ -360,6 +378,7 @@ final class KeyboardModel: ObservableObject {
     }
 
     private func cancelRecording() {
+        clearInlineMarkedText(restoreSelection: true)
         guard let requestID else { return }
         _ = DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID))
         resetToIdle()
@@ -371,10 +390,59 @@ final class KeyboardModel: ObservableObject {
         requestID = nil
         acknowledged = false
         correctionInFlight = nil
+        hasInlineMarkedText = false
+        inlineMarkedText = ""
+        replacedSelectionOnStart = nil
+        isStreamingInline = false
         phase = .idle
         liveText = ""
         holdZone = .none
         holdPull = 0
+    }
+
+    // MARK: - Direct In-Place Cursor Streaming (`setMarkedText`)
+
+    private func liveTextDidChange() {
+        guard phase != .idle, let requestID,
+              let snap = SharedTelemetryBus.shared.readLiveText(),
+              snap.requestID == requestID
+        else { return }
+        acknowledged = true
+        applyLiveText(snap.text)
+    }
+
+    private func applyLiveText(_ text: String) {
+        guard !text.isEmpty, text != liveText else { return }
+        liveText = text
+        syncInlineMarkedText(text)
+    }
+
+    private func syncInlineMarkedText(_ text: String) {
+        guard correctionInFlight == nil,
+              onScreen,
+              let proxy = controller?.proxy,
+              proxy.documentIdentifier == startDocumentID,
+              !editor.isSensitive(proxy),
+              text != inlineMarkedText
+        else { return }
+        proxy.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0))
+        inlineMarkedText = text
+        hasInlineMarkedText = true
+        if !isStreamingInline { isStreamingInline = true }
+    }
+
+    private func clearInlineMarkedText(restoreSelection: Bool) {
+        guard hasInlineMarkedText else { return }
+        hasInlineMarkedText = false
+        isStreamingInline = false
+        inlineMarkedText = ""
+        if let proxy = controller?.proxy, proxy.documentIdentifier == startDocumentID {
+            proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+            proxy.unmarkText()
+            if restoreSelection, let prev = replacedSelectionOnStart, !prev.isEmpty {
+                proxy.insertText(prev)
+            }
+        }
     }
 
     private func openApp() {
@@ -408,9 +476,9 @@ final class KeyboardModel: ObservableObject {
 
         switch state.phase {
         case .recording:
-            if state.liveText != liveText { liveText = state.liveText }
+            if !state.liveText.isEmpty { applyLiveText(state.liveText) }
         case .processing:
-            if state.liveText != liveText { liveText = state.liveText }
+            if !state.liveText.isEmpty { applyLiveText(state.liveText) }
             if phase != .processing { phase = .processing }
             if let deadline = state.deadlineAt {
                 armProcessingWatchdog(for: requestID, until: deadline)
@@ -430,6 +498,7 @@ final class KeyboardModel: ObservableObject {
             if let text = state.finalText { deliver(text, note: state.errorMessage) }
             resetToIdle()
         case .failed:
+            clearInlineMarkedText(restoreSelection: true)
             resetToIdle()
             if state.needsForeground {
                 liveness = .needsApp
@@ -446,13 +515,32 @@ final class KeyboardModel: ObservableObject {
         guard let requestID else { return }
         let sameField = onScreen && controller?.proxy.documentIdentifier == startDocumentID
         if sameField, let proxy = controller?.proxy {
-            let replaced = proxy.selectedText
-            proxy.insertText(text)
+            let replaced = replacedSelectionOnStart ?? proxy.selectedText
+            if hasInlineMarkedText {
+                let alreadyMatches = (text == inlineMarkedText)
+                    && (proxy.documentContextBeforeInput ?? "").hasSuffix(text)
+                hasInlineMarkedText = false
+                isStreamingInline = false
+                inlineMarkedText = ""
+                if alreadyMatches {
+                    // Zero-flicker instant commit of the live marked text already at the cursor.
+                    proxy.unmarkText()
+                } else {
+                    proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+                    proxy.unmarkText()
+                    proxy.insertText(text)
+                }
+            } else {
+                proxy.insertText(text)
+            }
             editor.recordInsertion(text, replacing: replaced)
             syncHistoryFlags()
             _ = DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .inserted))
             if let note { show(note) } else { show(L("已完成", "Done"), kind: .success, duration: 1.1) }
         } else {
+            hasInlineMarkedText = false
+            isStreamingInline = false
+            inlineMarkedText = ""
             UIPasteboard.general.string = text
             TextEditEngine.ClipboardMemory.handledCount = UIPasteboard.general.changeCount
             _ = DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .copied))

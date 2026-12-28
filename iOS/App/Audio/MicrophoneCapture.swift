@@ -20,9 +20,9 @@ final class MicrophoneCapture {
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true
     )!
-    private static let chunkBytes = 6_400       // 200 ms @ 16 kHz Int16 mono
+    private static let chunkBytes = 1_920       // 60 ms @ 16 kHz Int16 mono for ultra-low-latency streaming
     private static let minTailBytes = 320       // drop <10 ms finger-lift noise tails
-    private static let fadeInSamples = 400      // 25 ms raised-cosine ramp-in
+    private static let fadeInSamples = 240      // 15 ms raised-cosine ramp-in
 
     private let converterLock = NSLock()
     private var converter: AVAudioConverter?

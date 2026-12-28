@@ -15,14 +15,17 @@ import Foundation
 enum DarwinName {
     static let command = "com.type4me.ios.command"
     static let state = "com.type4me.ios.state"
+    static let liveText = "com.type4me.ios.liveText"
     static let keyboardAppeared = "com.type4me.ios.keyboardAppeared"
     static let configChanged = "com.type4me.ios.configChanged"
 }
 
-// MARK: - Lock-Free Shared Memory Telemetry Bus
+// MARK: - Lock-Free Shared Memory Telemetry & Live-Text Bus
 
-/// Fixed-layout C-compatible telemetry page mapped into both processes.
-/// Uses a SeqLock (`seq` odd while writing, even when consistent).
+/// Fixed-layout C-compatible shared memory header mapped into both processes.
+/// Uses two independent SeqLocks:
+/// - `seq`: real-time audio level, phase, sessionActive, host heartbeat (<200 ns).
+/// - `textSeq`: zero-disk-I/O UTF-8 streaming live transcript (<1 µs) stored at byte offset 256.
 private struct SharedTelemetryPage {
     var magic: UInt32
     var version: UInt32
@@ -34,6 +37,18 @@ private struct SharedTelemetryPage {
     var heartbeatUptimeMs: UInt64
     var hostPID: Int32
     var padding: Int32
+    // Live streaming text slot (SeqLock protected by `textSeq`)
+    var textSeq: UInt64
+    var textRequestUUIDHi: UInt64
+    var textRequestUUIDLo: UInt64
+    var textByteCount: UInt32
+    var textFlags: UInt32
+}
+
+struct LiveTextSnapshot: Equatable, Sendable {
+    var requestID: UUID
+    var text: String
+    var seq: UInt64
 }
 
 struct TelemetrySnapshot: Equatable, Sendable {
@@ -55,9 +70,12 @@ final class SharedTelemetryBus: @unchecked Sendable {
     static let shared = SharedTelemetryBus()
 
     private static let magic: UInt32 = 0x5434_4D32 // "T4M2"
-    private static let version: UInt32 = 1
-    private static let pageSize = 4096
+    private static let version: UInt32 = 2
+    private static let pageSize = 16_384
+    private static let textOffset = 256
+    private static let maxTextBytes = pageSize - textOffset
 
+    private var rawBase: UnsafeMutableRawPointer?
     private var pointer: UnsafeMutablePointer<SharedTelemetryPage>?
     private var fd: Int32 = -1
     private let mapLock = NSLock()
@@ -67,8 +85,8 @@ final class SharedTelemetryBus: @unchecked Sendable {
     }
 
     deinit {
-        if let ptr = pointer {
-            munmap(ptr, Self.pageSize)
+        if let base = rawBase {
+            munmap(base, Self.pageSize)
         }
         if fd >= 0 {
             close(fd)
@@ -101,16 +119,93 @@ final class SharedTelemetryBus: @unchecked Sendable {
             return nil
         }
         fd = opened
+        rawBase = raw
         let typed = raw.bindMemory(to: SharedTelemetryPage.self, capacity: 1)
         if typed.pointee.magic != Self.magic || typed.pointee.version != Self.version {
             typed.pointee = SharedTelemetryPage(
                 magic: Self.magic, version: Self.version, seq: 0,
                 audioLevel: 0, phaseRaw: 0, sessionActive: 0, reserved: 0,
-                heartbeatUptimeMs: 0, hostPID: 0, padding: 0
+                heartbeatUptimeMs: 0, hostPID: 0, padding: 0,
+                textSeq: 0, textRequestUUIDHi: 0, textRequestUUIDLo: 0,
+                textByteCount: 0, textFlags: 0
             )
         }
         pointer = typed
         return typed
+    }
+
+    /// Writes live streaming transcript directly into shared `mmap` memory (<1 µs,
+    /// zero APFS disk I/O, zero JSON encode) and fires a lightweight Darwin wakeup.
+    func writeLiveText(_ text: String, requestID: UUID) {
+        guard let p = ensureMapped(), let base = rawBase else { return }
+        let utf8 = Array(text.utf8)
+        let byteCount = min(utf8.count, Self.maxTextBytes)
+        let (hi, lo) = Self.packUUID(requestID)
+
+        let s = p.pointee.textSeq
+        p.pointee.textSeq = (s & ~1) + 1
+        OSMemoryBarrier()
+        p.pointee.textRequestUUIDHi = hi
+        p.pointee.textRequestUUIDLo = lo
+        p.pointee.textByteCount = UInt32(byteCount)
+        if byteCount > 0 {
+            let dst = base.advanced(by: Self.textOffset)
+            utf8.withUnsafeBytes { src in
+                if let srcBase = src.baseAddress {
+                    memcpy(dst, srcBase, byteCount)
+                }
+            }
+        }
+        OSMemoryBarrier()
+        p.pointee.textSeq = (s & ~1) + 2
+        DarwinNotifier.post(DarwinName.liveText)
+    }
+
+    /// Reads the latest streaming transcript straight from `mmap` memory (<1 µs).
+    func readLiveText() -> LiveTextSnapshot? {
+        guard let p = ensureMapped(), let base = rawBase else { return nil }
+        for _ in 0..<4 {
+            let s1 = p.pointee.textSeq
+            if (s1 & 1) != 0 { continue }
+            OSMemoryBarrier()
+            let hi = p.pointee.textRequestUUIDHi
+            let lo = p.pointee.textRequestUUIDLo
+            let count = Int(min(UInt32(Self.maxTextBytes), p.pointee.textByteCount))
+            var bytes = [UInt8](repeating: 0, count: count)
+            if count > 0 {
+                let src = base.advanced(by: Self.textOffset)
+                bytes.withUnsafeMutableBytes { dst in
+                    if let dstBase = dst.baseAddress {
+                        memcpy(dstBase, src, count)
+                    }
+                }
+            }
+            OSMemoryBarrier()
+            if p.pointee.textSeq == s1 {
+                guard hi != 0 || lo != 0 else { return nil }
+                let text = String(decoding: bytes, as: UTF8.self)
+                return LiveTextSnapshot(requestID: Self.unpackUUID(hi: hi, lo: lo), text: text, seq: s1)
+            }
+        }
+        return nil
+    }
+
+    private static func packUUID(_ uuid: UUID) -> (UInt64, UInt64) {
+        var u = uuid.uuid
+        return withUnsafeBytes(of: &u) { raw in
+            let hi = raw.load(fromByteOffset: 0, as: UInt64.self)
+            let lo = raw.load(fromByteOffset: 8, as: UInt64.self)
+            return (hi, lo)
+        }
+    }
+
+    private static func unpackUUID(hi: UInt64, lo: UInt64) -> UUID {
+        var bytes: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        withUnsafeMutableBytes(of: &bytes) { dst in
+            dst.storeBytes(of: hi, toByteOffset: 0, as: UInt64.self)
+            dst.storeBytes(of: lo, toByteOffset: 8, as: UInt64.self)
+        }
+        return UUID(uuid: bytes)
     }
 
     /// Writes audio level directly from the audio thread (<200 ns, lock-free).

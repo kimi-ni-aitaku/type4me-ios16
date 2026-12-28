@@ -390,6 +390,7 @@ final class VoiceSession: ObservableObject {
         state.errorMessage = nil
         state.needsForeground = false
         state.deadlineAt = nil
+        SharedTelemetryBus.shared.writeLiveText("", requestID: requestID)
         publishState()
 
         microphone.beginForwarding(
@@ -424,7 +425,8 @@ final class VoiceSession: ObservableObject {
                     if self.current === run, !cleaned.isEmpty, cleaned != self.liveText {
                         self.liveText = cleaned
                         self.state.liveText = cleaned
-                        self.publishState()
+                        // Zero-disk-I/O mmap streaming straight to keyboard (<1 µs)
+                        SharedTelemetryBus.shared.writeLiveText(cleaned, requestID: run.requestID)
                     }
                     if run.latestIsFinal { run.signalWaiter() }
                 case .error(let error):
