@@ -22,7 +22,6 @@ enum SettingsRoute: Hashable {
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var session: VoiceSession
-    @EnvironmentObject private var history: HistoryStore
     @ObservedObject private var modes = ModeStore.shared
     @ObservedObject private var appIcon = AppIconStore.shared
 
@@ -37,6 +36,7 @@ struct SettingsView: View {
     @State private var cornerQuotes = TextOutputSettings.cornerQuotes
     @State private var confirmClearConfig = false
     @State private var modeNotice: String?
+    @State private var memoryBadge = ""
 
     var body: some View {
         ScrollView {
@@ -63,6 +63,7 @@ struct SettingsView: View {
         .scrollIndicators(.hidden)
         .background(Ink.paper.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+        .onAppear { memoryBadge = SharedLog.memorySummary }
         .t4OnChange(of: model.configVersion) { _, _ in syncLocalState() }
         .alert(L("重置全部配置与词典？", "Reset all settings & dictionary?"), isPresented: $confirmClearConfig) {
             Button(L("重置", "Reset"), role: .destructive) {
@@ -316,7 +317,7 @@ struct SettingsView: View {
                     navRow(route: .appIcon, symbol: "app.badge", title: L("应用图标", "App Icon"), subtitle: appIcon.current.title, ok: nil)
                 }
                 Hairline()
-                navRow(route: .diagnostics, symbol: "waveform.path.ecg", title: L("诊断日志", "Diagnostics"), subtitle: SharedLog.memorySummary, ok: nil)
+                navRow(route: .diagnostics, symbol: "waveform.path.ecg", title: L("诊断日志", "Diagnostics"), subtitle: memoryBadge.isEmpty ? L("查看运行与连接日志", "View runtime logs") : memoryBadge, ok: nil)
             }
             .editorialCard(padding: 0)
         }

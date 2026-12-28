@@ -414,15 +414,19 @@ final class VoiceSession: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 switch event {
                 case .transcript(let transcript):
-                    let text = transcript.displayText
-                    guard !ASRRecognitionMode.isBatchRecordingPlaceholder(text) else { break }
-                    if !text.isEmpty || (!run.isStreaming && transcript.isFinal) {
-                        run.transcript = text
+                    let rawDisplay = transcript.displayText
+                    guard !ASRRecognitionMode.isBatchRecordingPlaceholder(rawDisplay) else { break }
+                    let cleaned = Self.sanitizeASRTranscript(rawDisplay, isFinal: transcript.isFinal)
+                    if cleaned != rawDisplay {
+                        self.log.add(L("已过滤语音识别尾部异常字符", "Filtered stray ASR tail artifact"))
+                    }
+                    if !cleaned.isEmpty || (!run.isStreaming && transcript.isFinal) {
+                        run.transcript = cleaned
                         run.latestIsFinal = transcript.isFinal
                     }
-                    if self.current === run, !text.isEmpty, text != self.liveText {
-                        self.liveText = text
-                        self.state.liveText = text
+                    if self.current === run, !cleaned.isEmpty, cleaned != self.liveText {
+                        self.liveText = cleaned
+                        self.state.liveText = cleaned
                         self.publishState()
                     }
                     if run.latestIsFinal { run.signalWaiter() }
@@ -484,7 +488,10 @@ final class VoiceSession: ObservableObject {
         await run.client?.disconnect()
 
         let effective = (!run.isStreaming && !run.latestIsFinal) ? "" : run.transcript
-        let raw = effective.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = Self.sanitizeASRTranscript(
+            effective.trimmingCharacters(in: .whitespacesAndNewlines),
+            isFinal: true
+        )
 
         if raw.isEmpty {
             let message = run.asrError ?? L("没有听到内容", "Didn't hear anything")
@@ -650,5 +657,47 @@ final class VoiceSession: ObservableObject {
         DictationChannel.write(state)
         state.pongFor = nil
         state.rememberedHotword = nil
+    }
+
+    /// Cleans two real-world streaming ASR artifacts without ever harming valid numbers:
+    /// 1. Collapses stray ASCII spaces inserted between adjacent CJK characters/punctuation.
+    /// 2. Strips a phantom trailing `"1"` emitted by Doubao 2.0 ITN on tail breath/clicks
+    ///    immediately after Chinese sentence particles or punctuation (e.g. `"对应的1"`, `"好的。1"`),
+    ///    while preserving valid numerals (`"第1"`, `"选1"`, `"加1"`, `"v2.1"`, `"101"`, etc.).
+    private static func sanitizeASRTranscript(_ text: String, isFinal: Bool) -> String {
+        guard !text.isEmpty else { return text }
+        var s = collapseCJKSpaces(text)
+        if s.hasSuffix("1"), s.count >= 2 {
+            let prev = s[s.index(before: s.index(before: s.endIndex))]
+            if Self.phantomOnePredecessors.contains(prev) {
+                s.removeLast()
+            }
+        }
+        return isFinal ? s.trimmingCharacters(in: .whitespacesAndNewlines) : s
+    }
+
+    /// Chinese structural particles & full-width punctuation that cannot validly
+    /// precede a bare trailing Arabic digit `"1"` at the end of a spoken clause.
+    private static let phantomOnePredecessors: Set<Character> = Set(
+        "，。！？、；：…的了呢吧啊吗呀嘛哦嗯哈啦呗哎哟哇哦"
+    )
+
+    private static func collapseCJKSpaces(_ text: String) -> String {
+        guard text.contains(" ") else { return text }
+        let chars = Array(text)
+        var out = String()
+        out.reserveCapacity(text.count)
+        for i in chars.indices {
+            let c = chars[i]
+            if c == " ", i > 0, i + 1 < chars.count {
+                let left = chars[i - 1].unicodeScalars.last
+                let right = chars[i + 1].unicodeScalars.first
+                if let left, let right, CJKAwareJoiner.isCJK(left) && CJKAwareJoiner.isCJK(right) {
+                    continue
+                }
+            }
+            out.append(c)
+        }
+        return out
     }
 }

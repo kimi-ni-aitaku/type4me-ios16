@@ -17,9 +17,9 @@ final class AudioSessionKeeper {
     private(set) var busyInterruption: MicrophoneBusy?
     private(set) var lastSilenceError: Error?
 
-    private let silenceFormat = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+    private let silenceFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
     private lazy var silenceBuffer: AVAudioPCMBuffer? = {
-        guard let buf = AVAudioPCMBuffer(pcmFormat: silenceFormat, frameCapacity: 44_100) else { return nil }
+        guard let buf = AVAudioPCMBuffer(pcmFormat: silenceFormat, frameCapacity: 48_000) else { return nil }
         buf.frameLength = buf.frameCapacity
         return buf
     }()

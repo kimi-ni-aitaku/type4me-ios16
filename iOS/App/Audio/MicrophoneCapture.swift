@@ -3,33 +3,38 @@ import AVFoundation
 import Foundation
 import os
 
-/// Microphone capture resampled to 16 kHz mono 16-bit PCM in 100 ms (3,200 B) chunks.
+/// Microphone capture resampled to 16 kHz mono 16-bit PCM in 200 ms (6,400 B) chunks
+/// (matching Mac `AudioCaptureEngine` and Volcengine Doubao 2.0 `audioChunkMs = 200`).
 ///
 /// Audio quality & performance guarantees:
-/// - `converter` is configured under lock BEFORE the tap starts (zero data race).
-/// - Output PCM buffer is sized strictly to the exact conversion frame count (never oversized)
-///   with a 10 ms fade-in on the first forwarded chunk to suppress MEMS hardware power-on pops.
-/// - RMS is computed via Accelerate `vDSP_rmsqv` SIMD.
-/// - Audio level writes straight into `SharedTelemetryBus` (`mmap`, <200 ns, zero MainActor hop).
+/// - Exact-fit `AVAudioPCMBuffer` capacity matching Mac `AudioCaptureEngine` (no `+32`
+///   over-request that forces `.noDataNow` filter ringing / zero-pad pops on every buffer).
+/// - Single-pole DC blocker + 25 ms raised-cosine fade-in eliminates MEMS power-on DC step
+///   and Taptic Engine chassis impulse pops that ASR ITN otherwise hallucinates as "1".
+/// - `converter.reset()` runs at the start of every utterance for zero cross-run bleed.
+/// - RMS computed via Accelerate `vDSP_rmsqv` SIMD; audio level written straight to
+///   `SharedTelemetryBus` (`mmap`, <200 ns, zero MainActor hop).
 final class MicrophoneCapture {
     private let logger = Logger(subsystem: "com.type4me.ios", category: "Microphone")
     private let queue = DispatchQueue(label: "com.type4me.ios.capture", qos: .userInteractive)
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true
     )!
-    private static let chunkBytes = 3_200 // 100 ms @ 16 kHz Int16 mono
-    private static let fadeInSamples = 160 // 10 ms @ 16 kHz
+    private static let chunkBytes = 6_400       // 200 ms @ 16 kHz Int16 mono
+    private static let minTailBytes = 320       // drop <10 ms finger-lift noise tails
+    private static let fadeInSamples = 400      // 25 ms raised-cosine ramp-in
 
     private let converterLock = NSLock()
     private var converter: AVAudioConverter?
-    private var reusableOutBuffer: AVAudioPCMBuffer?
-    private var floatScratch = [Float](repeating: 0, count: 1024)
+    private var floatScratch = [Float](repeating: 0, count: 2048)
 
     // Accessed strictly on `queue`
     private var ring = Data()
     private var ringReadOffset = 0
     private var isForwarding = false
-    private var needsFadeIn = false
+    private var fadeInRemaining = 0
+    private var dcPrevIn: Float = 0
+    private var dcPrevOut: Float = 0
     private var onChunk: ((Data) -> Void)?
     private var localLevelHandler: ((Float) -> Void)?
 
@@ -98,12 +103,13 @@ final class MicrophoneCapture {
         usingOwnEngine = false
         converterLock.lock()
         converter = nil
-        reusableOutBuffer = nil
         converterLock.unlock()
         if !keepForwarding {
             queue.sync {
                 isForwarding = false
-                needsFadeIn = false
+                fadeInRemaining = 0
+                dcPrevIn = 0
+                dcPrevOut = 0
                 ring.removeAll(keepingCapacity: true)
                 ringReadOffset = 0
                 onChunk = nil
@@ -114,12 +120,18 @@ final class MicrophoneCapture {
     }
 
     func beginForwarding(onChunk: @escaping (Data) -> Void, onLocalLevel: ((Float) -> Void)? = nil) {
+        converterLock.lock()
+        converter?.reset()
+        converterLock.unlock()
+
         queue.sync {
             ring.removeAll(keepingCapacity: true)
             ringReadOffset = 0
             self.onChunk = onChunk
             self.localLevelHandler = onLocalLevel
-            needsFadeIn = true
+            fadeInRemaining = Self.fadeInSamples
+            dcPrevIn = 0
+            dcPrevOut = 0
             isForwarding = true
         }
     }
@@ -128,10 +140,13 @@ final class MicrophoneCapture {
         SharedTelemetryBus.shared.writeLevel(0)
         return queue.sync {
             isForwarding = false
-            needsFadeIn = false
+            fadeInRemaining = 0
+            let remaining = ring.count - ringReadOffset
             let tail: Data
-            if ringReadOffset < ring.count {
-                tail = Data(ring[ringReadOffset..<ring.count])
+            if remaining >= Self.minTailBytes {
+                // Ensure even Int16 sample alignment.
+                let aligned = remaining & ~1
+                tail = Data(ring[ringReadOffset..<(ringReadOffset + aligned)])
             } else {
                 tail = Data()
             }
@@ -182,45 +197,43 @@ final class MicrophoneCapture {
         let conv = AVAudioConverter(from: inputFormat, to: targetFormat)
         converterLock.lock()
         converter = conv
-        reusableOutBuffer = nil
         converterLock.unlock()
     }
 
     private func handle(_ buffer: AVAudioPCMBuffer) {
+        guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return }
+
         converterLock.lock()
+        if converter == nil || converter?.inputFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: targetFormat)
+        }
         guard let converter else {
             converterLock.unlock()
             return
         }
-        let ratio = targetFormat.sampleRate / max(buffer.format.sampleRate, 1)
-        let exactCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
-        let output: AVAudioPCMBuffer
-        if let existing = reusableOutBuffer, existing.frameCapacity == exactCapacity {
-            output = existing
-        } else if let fresh = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: exactCapacity) {
-            reusableOutBuffer = fresh
-            output = fresh
-        } else {
+
+        // Exact capacity matching Mac `AudioCaptureEngine` — never over-request frames
+        // and never pre-assign `output.frameLength = frameCapacity`.
+        let frameCapacity = AVAudioFrameCount(
+            Double(buffer.frameLength) * targetFormat.sampleRate / buffer.format.sampleRate
+        )
+        guard frameCapacity > 0,
+              let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity)
+        else {
             converterLock.unlock()
             return
         }
 
-        // Apple AVAudioConverter contract: frameLength must equal available capacity before convert.
-        output.frameLength = output.frameCapacity
-        if let ch = output.int16ChannelData?[0] {
-            memset(ch, 0, Int(output.frameCapacity) * MemoryLayout<Int16>.size)
-        }
-
-        var consumed = false
+        var hasData = true
         var error: NSError?
         let status = converter.convert(to: output, error: &error) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
+            if hasData {
+                hasData = false
+                outStatus.pointee = .haveData
+                return buffer
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return buffer
+            outStatus.pointee = .noDataNow
+            return nil
         }
 
         guard status != .error, error == nil, output.frameLength > 0, let samples = output.int16ChannelData?[0] else {
@@ -228,7 +241,7 @@ final class MicrophoneCapture {
             return
         }
         let count = Int(output.frameLength)
-        let data = Data(bytes: samples, count: count * 2)
+        let data = Data(bytes: samples, count: count * MemoryLayout<Int16>.size)
 
         if floatScratch.count < count {
             floatScratch = [Float](repeating: 0, count: count)
@@ -247,10 +260,7 @@ final class MicrophoneCapture {
             guard let self, self.isForwarding else { return }
             self.localLevelHandler?(level)
             var payload = data
-            if self.needsFadeIn {
-                self.needsFadeIn = false
-                Self.applyFadeIn(&payload, samples: Self.fadeInSamples)
-            }
+            self.conditionSamples(&payload)
             self.ring.append(payload)
             while self.ring.count - self.ringReadOffset >= Self.chunkBytes {
                 let end = self.ringReadOffset + Self.chunkBytes
@@ -258,23 +268,45 @@ final class MicrophoneCapture {
                 self.ringReadOffset = end
                 self.onChunk?(chunk)
             }
-            if self.ringReadOffset >= 16_384 {
+            if self.ringReadOffset >= 32_768 {
                 self.ring.removeSubrange(0..<self.ringReadOffset)
                 self.ringReadOffset = 0
             }
         }
     }
 
-    private static func applyFadeIn(_ data: inout Data, samples fadeCount: Int) {
-        let total = data.count / 2
-        let limit = min(total, fadeCount)
-        guard limit > 0 else { return }
+    /// Removes DC offset (1-pole high-pass @ ~13 Hz) and applies a smooth 25 ms
+    /// raised-cosine fade-in on utterance start to eliminate MEMS/haptic pops.
+    private func conditionSamples(_ data: inout Data) {
+        let count = data.count / 2
+        guard count > 0 else { return }
         data.withUnsafeMutableBytes { raw in
             let ptr = raw.bindMemory(to: Int16.self)
-            for i in 0..<limit {
-                let gain = Float(i) / Float(limit)
-                ptr[i] = Int16(Float(ptr[i]) * gain)
+            var xPrev = dcPrevIn
+            var yPrev = dcPrevOut
+            var rem = fadeInRemaining
+            let totalFade = Float(Self.fadeInSamples)
+
+            for i in 0..<count {
+                let x = Float(ptr[i])
+                let y = x - xPrev + 0.995 * yPrev
+                xPrev = x
+                yPrev = y
+
+                var out = y
+                if rem > 0 {
+                    let progress = Float(Self.fadeInSamples - rem) / totalFade
+                    let gain = 0.5 - 0.5 * cosf(progress * .pi)
+                    out *= gain
+                    rem -= 1
+                }
+                let clamped = max(-32_768.0, min(32_767.0, out))
+                ptr[i] = Int16(clamped)
             }
+
+            dcPrevIn = xPrev
+            dcPrevOut = yPrev
+            fadeInRemaining = rem
         }
     }
 }

@@ -165,10 +165,16 @@ final class AppModel: ObservableObject {
     }
 
     func toggleSession() {
-        if session.isActive {
-            session.endSession(reason: L("手动关闭", "turned off manually"))
-        } else {
-            startSession(trigger: L("手动开启", "manual toggle"))
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+        // Yield one frame so the button press visual settles before AVAudioSession XPC runs.
+        Task { @MainActor in
+            await Task.yield()
+            if self.session.isActive {
+                self.session.endSession(reason: L("手动关闭", "turned off manually"))
+            } else {
+                self.startSession(trigger: L("手动开启", "manual toggle"))
+            }
         }
     }
 
@@ -246,15 +252,19 @@ struct RootView: View {
         Group {
             if model.onboardingCompleted {
                 ZStack(alignment: .bottom) {
-                    Group {
-                        switch model.tab {
-                        case .home:
+                    // Keep all 4 NavigationStacks mounted so switching tabs is instant (<2 ms)
+                    // with zero UINavigationController teardown/recreation stutter.
+                    ZStack {
+                        tabContainer(.home) {
                             NavigationStack { HomeView() }
-                        case .history:
+                        }
+                        tabContainer(.history) {
                             NavigationStack { HistoryTabView() }
-                        case .vocabulary:
+                        }
+                        tabContainer(.vocabulary) {
                             NavigationStack { VocabularyStudioView() }
-                        case .settings:
+                        }
+                        tabContainer(.settings) {
                             NavigationStack(path: $model.settingsPath) {
                                 SettingsView()
                                     .navigationDestination(for: SettingsRoute.self) { $0.destination }
@@ -263,14 +273,14 @@ struct RootView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if showsDock {
-                        FloatingTabPill(selection: $model.tab)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 8)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
+                    FloatingTabPill(selection: $model.tab)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                        .offset(y: showsDock ? 0 : 96)
+                        .opacity(showsDock ? 1 : 0)
+                        .allowsHitTesting(showsDock)
+                        .animation(.easeOut(duration: 0.20), value: showsDock)
                 }
-                .animation(.spring(response: 0.28, dampingFraction: 0.86), value: showsDock)
             } else {
                 OnboardingView()
             }
@@ -295,11 +305,24 @@ struct RootView: View {
             SessionStartedView()
         }
     }
+
+    @ViewBuilder
+    private func tabContainer<Content: View>(_ tab: AppTab, @ViewBuilder content: () -> Content) -> some View {
+        let active = model.tab == tab
+        content()
+            .opacity(active ? 1 : 0)
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+            .zIndex(active ? 1 : 0)
+    }
 }
 
-/// Typeless-inspired airy frosted floating 4-tab capsule bar.
+/// Crisp floating 4-tab capsule bar with single-pass material and matched-geometry pill glide.
 private struct FloatingTabPill: View {
     @Binding var selection: AppTab
+    @Namespace private var pillNS
+
+    private static let selectionHaptic = UISelectionFeedbackGenerator()
 
     var body: some View {
         HStack(spacing: 2) {
@@ -309,33 +332,40 @@ private struct FloatingTabPill: View {
             tabItem(.settings, icon: "gearshape", activeIcon: "gearshape.fill", title: L("设置", "Settings"))
         }
         .padding(5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(Ink.dock.opacity(0.86), in: Capsule())
-        .overlay(Capsule().strokeBorder(Ink.hairline.opacity(0.75), lineWidth: 0.5))
-        .shadow(color: Color.black.opacity(0.08), radius: 18, y: 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Ink.hairline.opacity(0.65), lineWidth: 0.5))
+        .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
     }
 
     private func tabItem(_ tab: AppTab, icon: String, activeIcon: String, title: String) -> some View {
         let active = selection == tab
         return Button {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                selection = tab
-            }
+            guard selection != tab else { return }
+            Self.selectionHaptic.selectionChanged()
+            // Switch tab immediately; only the pill highlight slides smoothly.
+            selection = tab
         } label: {
-            VStack(spacing: 3) {
-                Image(systemName: active ? activeIcon : icon)
-                    .font(.system(size: 17, weight: active ? .semibold : .regular))
-                Text(title)
-                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                    .lineLimit(1)
+            ZStack {
+                if active {
+                    Capsule()
+                        .fill(Ink.dockActivePill)
+                        .matchedGeometryEffect(id: "activeTabPill", in: pillNS)
+                }
+                VStack(spacing: 3) {
+                    Image(systemName: active ? activeIcon : icon)
+                        .font(.system(size: 17, weight: active ? .semibold : .regular))
+                    Text(title)
+                        .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(active ? Ink.primary : Ink.secondary)
             }
-            .foregroundStyle(active ? Ink.primary : Ink.secondary)
             .frame(maxWidth: .infinity)
             .frame(height: 48)
-            .background(active ? Ink.dockActivePill : Color.clear, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .animation(.interactiveSpring(response: 0.24, dampingFraction: 0.86), value: selection)
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
     }
 }

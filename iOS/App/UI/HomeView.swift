@@ -63,7 +63,7 @@ struct HomeView: View {
                 .frame(height: 34)
                 .background(statusBackground, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileTapStyle())
         }
     }
 
@@ -164,7 +164,7 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileTapStyle())
     }
 
     // MARK: - Engine & Mac Sync Hero Card
@@ -227,7 +227,7 @@ struct HomeView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Ink.surfaceElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileTapStyle())
     }
 
     // MARK: - Instant Trial Pad
@@ -452,14 +452,33 @@ struct HistoryTabView: View {
         .buttonStyle(.plain)
     }
 
+    private static var cachedFormatterLocaleID = ""
+    private static var cachedThisYearFormatter = DateFormatter()
+    private static var cachedWithYearFormatter = DateFormatter()
+
     private func dayTitle(_ day: Date) -> String {
         let cal = Calendar.current
         if cal.isDateInToday(day) { return L("今天", "Today") }
         if cal.isDateInYesterday(day) { return L("昨天", "Yesterday") }
-        let df = DateFormatter()
-        df.locale = AppLanguage.current.locale
-        df.setLocalizedDateFormatFromTemplate(cal.isDate(day, equalTo: Date(), toGranularity: .year) ? "MMMMd" : "yMMMMd")
-        return df.string(from: day)
+        let locale = AppLanguage.current.locale
+        if Self.cachedFormatterLocaleID != locale.identifier {
+            Self.cachedFormatterLocaleID = locale.identifier
+            Self.cachedThisYearFormatter.locale = locale
+            Self.cachedThisYearFormatter.setLocalizedDateFormatFromTemplate("MMMMd")
+            Self.cachedWithYearFormatter.locale = locale
+            Self.cachedWithYearFormatter.setLocalizedDateFormatFromTemplate("yMMMMd")
+        }
+        let sameYear = cal.isDate(day, equalTo: Date(), toGranularity: .year)
+        return (sameYear ? Self.cachedThisYearFormatter : Self.cachedWithYearFormatter).string(from: day)
+    }
+}
+
+private struct TactileTapStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
     }
 }
 
