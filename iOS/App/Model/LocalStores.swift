@@ -139,7 +139,7 @@ enum AppSettings {
     }
 
     static var sessionTimeoutMinutes: Int {
-        get { UserDefaults.standard.object(forKey: Key.timeout) as? Int ?? 60 }
+        get { UserDefaults.standard.object(forKey: Key.timeout) as? Int ?? 240 }
         set { UserDefaults.standard.set(newValue, forKey: Key.timeout) }
     }
 

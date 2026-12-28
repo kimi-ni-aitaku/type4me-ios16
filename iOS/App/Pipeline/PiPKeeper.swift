@@ -14,8 +14,10 @@ final class PiPKeeper: NSObject {
     var onLog: ((String) -> Void)?
     private(set) var isActive = false
 
+    /// Sub-pixel 0.1 pt height matches WeChat Keyboard's invisible video-call PiP technique,
+    /// eliminating the visible 1–2 px horizontal bar at the top of the screen.
     private let sourceView: UIView = {
-        let view = UIView(frame: CGRect(x: 0, y: 0, width: 160, height: 1))
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 300, height: 0.1))
         view.isUserInteractionEnabled = false
         view.alpha = 0.001
         return view
@@ -23,7 +25,7 @@ final class PiPKeeper: NSObject {
 
     private let callViewController: AVPictureInPictureVideoCallViewController = {
         let vc = AVPictureInPictureVideoCallViewController()
-        vc.preferredContentSize = CGSize(width: 160, height: 1)
+        vc.preferredContentSize = CGSize(width: 300, height: 0.1)
         vc.view.backgroundColor = .clear
         return vc
     }()
@@ -35,7 +37,10 @@ final class PiPKeeper: NSObject {
 
     func prepare() {
         wantsPrepared = true
-        guard controller == nil else { return }
+        if controller != nil {
+            ensureRunning()
+            return
+        }
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             onLog?(L("当前设备不支持画中画", "Picture in Picture is not supported on this device"))
             return

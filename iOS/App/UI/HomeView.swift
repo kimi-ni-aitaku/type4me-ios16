@@ -554,25 +554,48 @@ struct SessionStartedView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Subtle top-left visual nudge pointing right toward iOS's system back breadcrumb
+            HStack {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.up.left")
+                        .font(.system(size: 12, weight: .bold))
+                    Text(L("点左上角秒回刚才的 App", "Tap top-left to jump back"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .foregroundStyle(Ink.forest)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(Ink.forestSoft, in: Capsule())
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+
             Spacer()
             VStack(spacing: 18) {
                 ZStack {
                     Circle()
+                        .fill(Ink.forestSoft)
+                        .frame(width: 110, height: 110)
+                    Circle()
                         .fill(Ink.primary)
-                        .frame(width: 88, height: 88)
-                    InkWaveVisualizer(meter: session.meter, active: true, processing: false, color: Ink.paper, barCount: 5, maxHeight: 26)
+                        .frame(width: 86, height: 86)
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 32, weight: .bold))
+                        .foregroundStyle(Ink.paper)
                 }
                 Text(L("后台语音引擎已就绪", "Voice Engine Armed"))
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(Ink.primary)
-                Text(L("切回刚才的 App，按住键盘中央圆钮即可口述。", "Return to your previous app and hold the mic button to speak."))
-                    .font(.system(size: 15))
+                Text(L("直接切回刚才的 App，按住键盘中央圆钮即可秒开语音。\n在「设置 › 闲置自动关闭」选「一直待命」可避免重复唤醒。", "Switch back to your previous app and hold the mic orb to speak.\nSet Idle Timeout to Always On in Settings to stay armed."))
+                    .font(.system(size: 14.5))
                     .foregroundStyle(Ink.secondary)
                     .multilineTextAlignment(.center)
+                    .lineSpacing(3.5)
                     .padding(.horizontal, 28)
             }
             Spacer()
-            Button(L("留在首页", "Stay Here")) {
+            Button(L("留在 Type4Me", "Stay in Type4Me")) {
                 model.showsSessionStarted = false
                 dismiss()
             }
