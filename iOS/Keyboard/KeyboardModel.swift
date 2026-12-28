@@ -225,6 +225,7 @@ final class KeyboardModel: ObservableObject {
         llmConfigured = SharedSettings.llmConfigured
         alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
         orbStyle = SharedSettings.orbStyle
+        translationTarget = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
         if !llmConfigured, mode.usesLLM { mode = .quick }
     }
 
@@ -359,7 +360,12 @@ final class KeyboardModel: ObservableObject {
             : nil
 
         guard DictationChannel.send(KeyboardCommand(
-            kind: .start, requestID: id, mode: mode, field: field, correction: correctionInFlight?.request
+            kind: .start,
+            requestID: id,
+            mode: mode,
+            translationTarget: mode.kind == .translation ? translationTarget.rawValue : nil,
+            field: field,
+            correction: correctionInFlight?.request
         )) else {
             resetToIdle()
             show(L("无法发送录音指令，请重启 Type4Me", "Couldn't send start command; reopen Type4Me"), kind: .error)

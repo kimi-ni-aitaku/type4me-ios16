@@ -6,10 +6,20 @@ final class ModeStore: ObservableObject {
     static let shared = ModeStore()
 
     @Published private(set) var modes: [ModeDefinition]
+    private var configToken: DarwinNotifier.Token?
 
     private init() {
         ModeLibrary.addIntelliSenseIfNeeded()
         modes = ModeLibrary.all
+        configToken = DarwinNotifier.shared.observe(DarwinName.configChanged) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let latest = ModeLibrary.all
+                if self.modes != latest {
+                    self.modes = latest
+                }
+            }
+        }
     }
 
     var keyboardCount: Int { modes.filter(\.onKeyboard).count }

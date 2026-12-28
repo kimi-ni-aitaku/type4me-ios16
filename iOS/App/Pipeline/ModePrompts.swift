@@ -9,9 +9,15 @@ enum ModePrompts {
         let user: String
     }
 
-    static func request(for mode: DictationMode, text: String, hotwords: [String] = []) -> Request? {
+    static func request(
+        for mode: DictationMode,
+        text: String,
+        hotwords: [String] = [],
+        translationTargetOverride: TranslationLanguage? = nil
+    ) -> Request? {
         if mode.kind == .translation {
-            return render(TranslationPromptBuilder.prompt(target: translationTarget(of: mode)), text: text, hotwords: hotwords)
+            let target = translationTargetOverride ?? translationTarget(of: mode)
+            return render(TranslationPromptBuilder.prompt(target: target), text: text, hotwords: hotwords)
         }
         let edited = mode.definition?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if edited.isEmpty {
@@ -30,8 +36,13 @@ enum ModePrompts {
     }
 
     /// The Mac's second attempt after a reply in the wrong language.
-    static func translationRetry(for mode: DictationMode, text: String) -> Request {
-        render(TranslationPromptBuilder.retryPrompt(target: translationTarget(of: mode)), text: text, hotwords: [])
+    static func translationRetry(
+        for mode: DictationMode,
+        text: String,
+        translationTargetOverride: TranslationLanguage? = nil
+    ) -> Request {
+        let target = translationTargetOverride ?? translationTarget(of: mode)
+        return render(TranslationPromptBuilder.retryPrompt(target: target), text: text, hotwords: [])
     }
 
     static func translationTarget(of mode: DictationMode) -> TranslationLanguage {

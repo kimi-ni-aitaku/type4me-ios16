@@ -55,10 +55,12 @@ struct ModeDefinition: Codable, Identifiable, Equatable, Sendable {
 /// Shared mode library with in-memory caching invalidated on write or explicit reload.
 enum ModeLibrary {
     private static let key = "modes.v1"
+    private static let genKey = "modes.v1.gen"
     private static let migrationKey = "modes.intelliSenseAdded"
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cachedModes: [ModeDefinition]?
     nonisolated(unsafe) private static var cachedByID: [String: ModeDefinition] = [:]
+    nonisolated(unsafe) private static var cachedGen: Int = -1
 
     static let defaults: [ModeDefinition] = [
         .builtIn(.intelliSense),
@@ -72,6 +74,7 @@ enum ModeLibrary {
         lock.lock()
         cachedModes = nil
         cachedByID.removeAll(keepingCapacity: true)
+        cachedGen = -1
         lock.unlock()
     }
 
@@ -92,8 +95,11 @@ enum ModeLibrary {
 
     static var all: [ModeDefinition] {
         get {
+            // Generation counter auto-invalidates cache across App <-> Keyboard processes
+            // whenever either process updates modes (e.g. changing translation target language).
+            let currentGen = SharedContainer.defaults?.integer(forKey: genKey) ?? 0
             lock.lock()
-            if let cached = cachedModes {
+            if let cached = cachedModes, cachedGen == currentGen {
                 lock.unlock()
                 return cached
             }
@@ -106,15 +112,17 @@ enum ModeLibrary {
             } else {
                 resolved = defaults
             }
-            storeCache(resolved)
+            storeCache(resolved, gen: currentGen)
             return resolved
         }
         set {
             let clean = repaired(newValue)
+            let nextGen = (SharedContainer.defaults?.integer(forKey: genKey) ?? 0) &+ 1
             if let data = try? JSONEncoder().encode(clean) {
                 SharedContainer.defaults?.set(data, forKey: key)
+                SharedContainer.defaults?.set(nextGen, forKey: genKey)
             }
-            storeCache(clean)
+            storeCache(clean, gen: nextGen)
             DarwinNotifier.post(DarwinName.configChanged)
         }
     }
@@ -129,11 +137,12 @@ enum ModeLibrary {
         return def
     }
 
-    private static func storeCache(_ modes: [ModeDefinition]) {
+    private static func storeCache(_ modes: [ModeDefinition], gen: Int) {
         let map = Dictionary(uniqueKeysWithValues: modes.map { ($0.id, $0) })
         lock.lock()
         cachedModes = modes
         cachedByID = map
+        cachedGen = gen
         lock.unlock()
     }
 

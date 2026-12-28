@@ -286,6 +286,7 @@ struct KeyboardCommand: Codable, Equatable, Sendable {
     var kind: Kind
     var requestID: UUID?
     var mode: DictationMode?
+    var translationTarget: String?
     var delivery: Delivery?
     var field: FieldContext?
     var correction: CorrectionRequest?

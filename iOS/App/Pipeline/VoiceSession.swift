@@ -42,6 +42,7 @@ final class VoiceSession: ObservableObject {
     private final class Run {
         let requestID: UUID
         let mode: DictationMode
+        let translationTarget: TranslationLanguage?
         let historyID = UUID()
         var field: FieldContext?
         var correction: CorrectionRequest?
@@ -62,9 +63,16 @@ final class VoiceSession: ObservableObject {
         private var waitContinuation: CheckedContinuation<Void, Never>?
         private var waitTimeoutTask: Task<Void, Never>?
 
-        init(requestID: UUID, mode: DictationMode, field: FieldContext?, correction: CorrectionRequest?) {
+        init(
+            requestID: UUID,
+            mode: DictationMode,
+            translationTarget: TranslationLanguage?,
+            field: FieldContext?,
+            correction: CorrectionRequest?
+        ) {
             self.requestID = requestID
             self.mode = mode
+            self.translationTarget = translationTarget
             self.field = field
             self.correction = correction
         }
@@ -251,6 +259,7 @@ final class VoiceSession: ObservableObject {
             startDictation(
                 requestID: requestID,
                 mode: command.mode ?? .quick,
+                translationTarget: command.translationTarget.flatMap(TranslationLanguage.init(rawValue:)),
                 field: command.field,
                 correction: command.correction
             )
@@ -285,6 +294,7 @@ final class VoiceSession: ObservableObject {
     private func startDictation(
         requestID: UUID,
         mode: DictationMode,
+        translationTarget: TranslationLanguage?,
         field: FieldContext?,
         correction: CorrectionRequest?
     ) {
@@ -307,7 +317,13 @@ final class VoiceSession: ObservableObject {
         options.hotwords = VocabularyStore.shared.hotwords
         options.customURLSessionConfiguration = SharedHTTPPool.asrConfiguration
 
-        let run = Run(requestID: requestID, mode: mode, field: field, correction: correction)
+        let run = Run(
+            requestID: requestID,
+            mode: mode,
+            translationTarget: translationTarget,
+            field: field,
+            correction: correction
+        )
         run.client = client
         run.isStreaming = variant.isStreaming
 
@@ -530,7 +546,12 @@ final class VoiceSession: ObservableObject {
                 ? PhoneIntelliSense.request(text: input, field: run.field, hotwords: hotwords)
                 : nil
             if let endpoint = ConfigStore.llm, let config = LLMEndpointConfig(endpoint: endpoint),
-               let request = intelli?.prompt ?? ModePrompts.request(for: run.mode, text: input, hotwords: hotwords) {
+               let request = intelli?.prompt ?? ModePrompts.request(
+                   for: run.mode,
+                   text: input,
+                   hotwords: hotwords,
+                   translationTargetOverride: run.translationTarget
+               ) {
                 let started = Date()
                 do {
                     let client = ChatClient(config: config)
@@ -543,11 +564,23 @@ final class VoiceSession: ObservableObject {
                         }
                     }
                     if run.mode.kind == .translation {
-                        let checked = try await checkTranslation(output, raw: input, mode: run.mode, client: client)
+                        let checked = try await checkTranslation(
+                            output,
+                            raw: input,
+                            mode: run.mode,
+                            targetOverride: run.translationTarget,
+                            client: client
+                        )
                         output = checked.text
                         note = checked.note
                     }
-                    log.add(L("\(run.mode.title) 完成（\(Int(Date().timeIntervalSince(started) * 1000)) ms）", "\(run.mode.title) done (\(Int(Date().timeIntervalSince(started) * 1000)) ms)"))
+                    let modeLabel: String = {
+                        if run.mode.kind == .translation, let target = run.translationTarget {
+                            return ModeDefinition.builtInName(.translation, target: target)
+                        }
+                        return run.mode.title
+                    }()
+                    log.add(L("\(modeLabel) 完成（\(Int(Date().timeIntervalSince(started) * 1000)) ms）", "\(modeLabel) done (\(Int(Date().timeIntervalSince(started) * 1000)) ms)"))
                 } catch {
                     note = L("处理失败，已用原文", "Processing failed; used original")
                     log.add(L("\(run.mode.title) 失败：\(error.localizedDescription)", "\(run.mode.title) failed: \(error.localizedDescription)"))
@@ -560,8 +593,14 @@ final class VoiceSession: ObservableObject {
         finish(run, text: TextOutputSettings.format(output, mode: definition), raw: raw, error: note)
     }
 
-    private func checkTranslation(_ output: String, raw: String, mode: DictationMode, client: ChatClient) async throws -> (text: String, note: String?) {
-        let target = ModePrompts.translationTarget(of: mode)
+    private func checkTranslation(
+        _ output: String,
+        raw: String,
+        mode: DictationMode,
+        targetOverride: TranslationLanguage?,
+        client: ChatClient
+    ) async throws -> (text: String, note: String?) {
+        let target = targetOverride ?? ModePrompts.translationTarget(of: mode)
         let validator = TranslationOutputValidator.production
         var candidate = output
         var attempt = TranslationValidationAttempt.initial
@@ -571,7 +610,7 @@ final class VoiceSession: ObservableObject {
                 return (candidate, nil)
             case .retry:
                 log.add(L("翻译语言不符，重试一次", "Wrong translation language; retrying"))
-                let retry = ModePrompts.translationRetry(for: mode, text: raw)
+                let retry = ModePrompts.translationRetry(for: mode, text: raw, translationTargetOverride: target)
                 candidate = try await client.complete(system: retry.system, user: retry.user)
                 attempt = .retry
             case .reject:
