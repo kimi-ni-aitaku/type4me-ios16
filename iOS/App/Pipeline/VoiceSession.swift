@@ -95,6 +95,7 @@ final class VoiceSession: ObservableObject {
                     waitTimeoutTask?.cancel()
                     waitTimeoutTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(Int(max(10, remaining * 1000))))
+                        guard !Task.isCancelled else { return }
                         self?.signalWaiter()
                     }
                 }
@@ -197,6 +198,12 @@ final class VoiceSession: ObservableObject {
         status = .off
         expiresAt = nil
         if let reason { log.add(L("会话结束：\(reason)", "Session ended: \(reason)")) }
+        publishState()
+    }
+
+    func refreshIdleTimeout() {
+        guard status == .idle else { return }
+        scheduleIdleTimeout()
         publishState()
     }
 
@@ -340,10 +347,16 @@ final class VoiceSession: ObservableObject {
         // Launch network connect concurrently with microphone engine startup.
         run.pumpTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
+                guard !Task.isCancelled else { return }
                 try await client.connect(config: config, options: options)
+                if Task.isCancelled {
+                    await client.disconnect()
+                    return
+                }
                 let events = await client.events
                 await MainActor.run {
-                    self?.consume(events, run: run)
+                    guard let self, self.current === run else { return }
+                    self.consume(events, run: run)
                 }
                 for await chunk in stream {
                     if Task.isCancelled { break }
@@ -400,14 +413,17 @@ final class VoiceSession: ObservableObject {
 
         current = run
         status = .recording
-        liveText = variant.isStreaming ? "" : L("录音中 · 松手后识别", "Recording · transcribes on release")
+        // Never inject UI placeholder strings into `state.liveText` for batch ASR
+        // (doing so would insert literal "录音中 · 松手后识别" into the user's text field!).
+        liveText = ""
         idleTimeoutTask?.cancel()
         idleTimeoutTask = nil
 
         state.phase = .recording
+        state.isStreaming = variant.isStreaming
         state.requestID = requestID
         state.mode = mode
-        state.liveText = liveText
+        state.liveText = ""
         state.finalText = nil
         state.correction = nil
         state.errorMessage = nil
@@ -441,11 +457,11 @@ final class VoiceSession: ObservableObject {
                     let rawDisplay = transcript.displayText
                     guard !ASRRecognitionMode.isBatchRecordingPlaceholder(rawDisplay) else { break }
                     let cleaned = Self.sanitizeASRTranscript(transcript)
-                    if !cleaned.isEmpty || (!run.isStreaming && transcript.isFinal) {
+                    if !cleaned.isEmpty || transcript.isFinal {
                         run.transcript = cleaned
                         run.latestIsFinal = transcript.isFinal
                     }
-                    if self.current === run, !cleaned.isEmpty, cleaned != self.liveText {
+                    if self.current === run, cleaned != self.liveText, (!cleaned.isEmpty || transcript.isFinal) {
                         self.liveText = cleaned
                         self.state.liveText = cleaned
                         // Zero-disk-I/O mmap streaming straight to keyboard (<1 µs)
@@ -534,7 +550,7 @@ final class VoiceSession: ObservableObject {
 
         let input = VocabularyStore.shared.apply(to: raw)
         var output = input
-        var note: String?
+        var note: String? = run.asrError.map { L("识别连接中途中断，已保留已识别内容（\($0)）", "Speech connection interrupted; kept partial text (\($0))") }
         let definition = run.mode.definition
         let threshold = definition?.shortTextExemption ?? 0
         let skipsLLM = run.mode.usesLLM && threshold > 0
@@ -778,10 +794,10 @@ final class VoiceSession: ObservableObject {
         "分秒年月日时周天元块毛角万千百十零一二三四五六七八九两每排"
     )
 
-    /// Chinese structural particles & full-width punctuation that cannot validly
-    /// precede a bare trailing Arabic digit `"1"` in finalized dictation.
+    /// Only unmistakable Chinese sentence-ending punctuation & modal particles that
+    /// cannot validly precede a bare trailing `"1"` (preserves valid `"版本：1"` / `"我选的1"`).
     private static let finalPhantomOnePredecessors: Set<Character> = Set(
-        "，。！？、；：…的了呢吧啊吗呀嘛哦嗯哈啦呗哎哟哇"
+        "，。！？、；…呢吧啊吗呀嘛哦嗯哈啦呗哎哟哇"
     )
 
     private static func collapseCJKSpaces(_ text: String) -> String {

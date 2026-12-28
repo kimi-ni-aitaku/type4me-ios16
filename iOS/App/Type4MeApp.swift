@@ -97,6 +97,7 @@ final class AppModel: ObservableObject {
 
     private var queuedSheet: ActiveSheet?
     private var pendingSessionStart: (trigger: String, confirm: Bool)?
+    private var pendingShowSessionStarted = false
     private var keyboardToken: DarwinNotifier.Token?
 
     init() {
@@ -127,11 +128,22 @@ final class AppModel: ObservableObject {
     }
 
     func sheetDismissed() {
-        guard let next = queuedSheet else { return }
-        queuedSheet = nil
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
-            if self.activeSheet == nil { self.activeSheet = next }
+        if let next = queuedSheet {
+            queuedSheet = nil
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(60))
+                if self.activeSheet == nil { self.activeSheet = next }
+            }
+            return
+        }
+        if pendingShowSessionStarted {
+            pendingShowSessionStarted = false
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(60))
+                if self.activeSheet == nil, self.session.isActive {
+                    self.showsSessionStarted = true
+                }
+            }
         }
     }
 
@@ -202,6 +214,7 @@ final class AppModel: ObservableObject {
     }
 
     func answerAIConsent(agreed: Bool) {
+        let wasPresentingSheet = (activeSheet != nil)
         activeSheet = nil
         let pending = pendingSessionStart
         pendingSessionStart = nil
@@ -212,7 +225,15 @@ final class AppModel: ObservableObject {
             "Granted AI consent for \(AIConsent.recipients.map(\.name).joined(separator: ", "))"
         ))
         if let pending, micGranted, !session.isActive {
-            startSession(trigger: pending.trigger, confirm: pending.confirm)
+            // Defer `.fullScreenCover` presentation until the consent sheet finishes dismissing on iOS 16.
+            session.startSession(trigger: pending.trigger)
+            if pending.confirm, session.isActive {
+                if wasPresentingSheet {
+                    pendingShowSessionStarted = true
+                } else {
+                    showsSessionStarted = true
+                }
+            }
         }
     }
 

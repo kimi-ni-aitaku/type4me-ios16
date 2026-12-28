@@ -99,26 +99,96 @@ enum ChatClientError: LocalizedError {
     }
 }
 
+/// Caches winning parameter fallback strategies per `(baseURL, model)` so models
+/// that require `"minimal"` thinking or reject `temperature` never repeat HTTP 400.
+private enum ChatCompatibilityCache {
+    struct Strategy: Sendable {
+        var thinkingOverride: String?
+        var includeTemperature: Bool
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: Strategy] = [:]
+
+    static func get(for key: String) -> Strategy? {
+        lock.lock()
+        let v = cache[key]
+        lock.unlock()
+        return v
+    }
+
+    static func set(_ strategy: Strategy, for key: String) {
+        lock.lock()
+        cache[key] = strategy
+        lock.unlock()
+    }
+}
+
 /// Unified OpenAI-compatible (`/chat/completions`) and Anthropic (`/messages`) client.
 /// Features:
 /// - Prompt-prefix caching (`system` role + Anthropic `cache_control: ephemeral`)
-/// - Auto thinking-off with safe HTTP 400/422 fallback retry for custom/new models
-/// - Crisp deterministic decoding (`temperature: 0.2`) for fast, faithful polishing
+/// - Auto thinking-off with cached HTTP 400/422 fallback retry for reasoning/new models
+/// - Crisp deterministic decoding (`temperature: 0.2`) for non-reasoning models
 struct ChatClient: Sendable {
     let config: LLMEndpointConfig
 
+    private var cacheKey: String { "\(config.baseURL)|\(config.model)" }
+
+    /// Reasoning-only models (OpenAI o1/o3/o4/gpt-5, Kimi K3, GLM-5.3, Claude Opus 5.5)
+    /// reject explicit non-1.0 `temperature` with HTTP 400.
+    private var defaultIncludeTemperature: Bool {
+        let lower = config.model.lowercased()
+        let isReasoningOnly = lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")
+            || lower.contains("kimi-k3") || lower.contains("kimi-k2.7")
+            || lower.contains("glm-5.3") || lower.contains("claude-opus-5")
+            || (lower.hasPrefix("gpt-5") && config.thinkingOff == nil)
+        return !isReasoningOnly
+    }
+
     func complete(system: String?, user: String, timeout: TimeInterval = 20) async throws -> String {
+        if let cached = ChatCompatibilityCache.get(for: cacheKey) {
+            return try await send(
+                system: system,
+                user: user,
+                timeout: timeout,
+                thinkingOverride: cached.thinkingOverride,
+                includeTemperature: cached.includeTemperature
+            )
+        }
+
+        let initialTemp = defaultIncludeTemperature
         do {
-            return try await send(system: system, user: user, timeout: timeout, thinkingOverride: nil)
-        } catch ChatClientError.http(let code, _) where (code == 400 || code == 422) && hasOptionalThinkingControls {
-            // For Gemini 3.x Flash models that require "minimal" instead of "none", try "minimal" once,
-            // then fall back cleanly to omitting all optional thinking fields.
-            if config.provider == LLMProvider.gemini.rawValue {
-                if let minimal = try? await send(system: system, user: user, timeout: timeout, thinkingOverride: "minimal") {
+            return try await send(
+                system: system,
+                user: user,
+                timeout: timeout,
+                thinkingOverride: nil,
+                includeTemperature: initialTemp
+            )
+        } catch ChatClientError.http(let code, _) where code == 400 || code == 422 {
+            // 1. Gemini 3.x Flash models require `"minimal"` instead of `"none"`.
+            if config.provider == LLMProvider.gemini.rawValue && hasOptionalThinkingControls {
+                if let minimal = try? await send(
+                    system: system,
+                    user: user,
+                    timeout: timeout,
+                    thinkingOverride: "minimal",
+                    includeTemperature: initialTemp
+                ) {
+                    ChatCompatibilityCache.set(.init(thinkingOverride: "minimal", includeTemperature: initialTemp), for: cacheKey)
                     return minimal
                 }
             }
-            return try await send(system: system, user: user, timeout: timeout, thinkingOverride: "omit")
+            // 2. Fallback: omit optional thinking controls AND explicit temperature for strict endpoints.
+            let fallback = try await send(
+                system: system,
+                user: user,
+                timeout: timeout,
+                thinkingOverride: "omit",
+                includeTemperature: false
+            )
+            ChatCompatibilityCache.set(.init(thinkingOverride: "omit", includeTemperature: false), for: cacheKey)
+            return fallback
         }
     }
 
@@ -130,7 +200,8 @@ struct ChatClient: Sendable {
         system: String?,
         user: String,
         timeout: TimeInterval,
-        thinkingOverride: String?
+        thinkingOverride: String?,
+        includeTemperature: Bool
     ) async throws -> String {
         let includeThinkingControls = (thinkingOverride != "omit")
         let isClaude = LLMProvider(rawValue: config.provider) == .claude
@@ -150,9 +221,11 @@ struct ChatClient: Sendable {
             body = [
                 "model": config.model,
                 "max_tokens": 2048,
-                "temperature": 0.2,
                 "messages": [["role": "user", "content": user]],
             ]
+            if includeTemperature {
+                body["temperature"] = 0.2
+            }
             if let system, !system.isEmpty {
                 body["system"] = [[
                     "type": "text",
@@ -177,9 +250,11 @@ struct ChatClient: Sendable {
             body = [
                 "model": config.model,
                 "messages": messages,
-                "temperature": 0.2,
                 "stream": false,
             ]
+            if includeTemperature {
+                body["temperature"] = 0.2
+            }
 
             if includeThinkingControls {
                 var effort = thinkingOverride ?? config.reasoningEffort

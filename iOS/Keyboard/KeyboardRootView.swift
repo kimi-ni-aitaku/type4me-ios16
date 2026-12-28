@@ -63,12 +63,6 @@ struct KeyboardRootView: View {
 
     var body: some View {
         ZStack {
-            // Subtle sky-mist backdrop ONLY in Sky Cloud style while actively speaking/processing
-            if !isIdle && model.hasFullAccess && model.orbStyle == .skyCloud {
-                SkyAtmosphereBackdrop(meter: model.meter, mood: orbMood, isDark: palette.isDark)
-                    .transition(.opacity)
-            }
-
             VStack(spacing: 0) {
                 if model.hasFullAccess {
                     topBar
@@ -216,7 +210,7 @@ struct KeyboardRootView: View {
             if model.phase == .processing { return palette.skyTint }
             if model.holdZone == .cancel { return palette.cancelTint }
             if model.holdZone == .lock { return palette.lockTint }
-            return model.orbStyle == .skyCloud ? palette.skyTint : palette.ink
+            return palette.skyTint
         }()
 
         let statusText: String = {
@@ -228,6 +222,9 @@ struct KeyboardRootView: View {
             }
             if model.holdZone == .lock {
                 return L("松手锁定 · 解放双手", "Release to lock hands-free")
+            }
+            if !model.isStreamingASR {
+                return L("录音中 · 松手后识别", "Recording · transcribes on release")
             }
             if model.mode.kind == .translation {
                 return L("实时输入 · 译为\(model.translationTarget.displayName)", "Live · Translate → \(model.translationTarget.displayName)")
@@ -474,14 +471,13 @@ private struct CenterOrbGestureControl: View {
         let targetDiameter = isActive ? activeDiameter : baseDiameter
 
         SignatureVoiceOrb(
-            style: model.orbStyle,
             meter: model.meter,
             mood: mood,
             diameter: targetDiameter,
             isDark: palette.isDark,
             isCorrecting: model.isCorrecting
         )
-        .frame(width: activeDiameter + 24, height: activeDiameter + 14)
+        .frame(width: activeDiameter + 28, height: activeDiameter + 18)
         .scaleEffect(pressed && !isActive ? 0.94 : 1)
         .offset(x: dragX)
         .animation(.spring(response: 0.24, dampingFraction: 0.80), value: isActive)
@@ -601,7 +597,7 @@ private struct ModeStrip: View {
     let palette: KBPalette
 
     var body: some View {
-        let modes = DictationMode.keyboardOrder
+        let modes = model.keyboardModes
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {

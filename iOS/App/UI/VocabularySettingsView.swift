@@ -12,6 +12,7 @@ struct VocabularyStudioView: View {
     @State private var showsSearch = false
     @State private var showsAddHotword = false
     @State private var showsBulkAdd = false
+    @State private var pendingBulkAdd = false
     @State private var editingSnippet: SnippetDraft?
 
     var embeddedInNavigation: Bool = false
@@ -139,13 +140,15 @@ struct VocabularyStudioView: View {
         .toolbar(embeddedInNavigation ? .visible : .hidden, for: .navigationBar)
         .navigationTitle(embeddedInNavigation ? (selectedTab == .hotwords ? L("热词", "Hotwords") : L("片段替换", "Snippets")) : "")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showsAddHotword) {
+        .sheet(isPresented: $showsAddHotword, onDismiss: {
+            if pendingBulkAdd {
+                pendingBulkAdd = false
+                showsBulkAdd = true
+            }
+        }) {
             NavigationStack { HotwordAddSheet(onOpenBulk: {
+                pendingBulkAdd = true
                 showsAddHotword = false
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(120))
-                    showsBulkAdd = true
-                }
             }) }
             .presentationDetents([.medium])
         }

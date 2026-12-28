@@ -79,6 +79,8 @@ final class SharedTelemetryBus: @unchecked Sendable {
     private var pointer: UnsafeMutablePointer<SharedTelemetryPage>?
     private var fd: Int32 = -1
     private let mapLock = NSLock()
+    private let seqWriteLock = NSLock()
+    private let textWriteLock = NSLock()
 
     private init() {
         _ = ensureMapped()
@@ -98,7 +100,6 @@ final class SharedTelemetryBus: @unchecked Sendable {
     }
 
     private func ensureMapped() -> UnsafeMutablePointer<SharedTelemetryPage>? {
-        if let pointer { return pointer }
         mapLock.lock()
         defer { mapLock.unlock() }
         if let pointer { return pointer }
@@ -142,6 +143,7 @@ final class SharedTelemetryBus: @unchecked Sendable {
         let byteCount = min(utf8.count, Self.maxTextBytes)
         let (hi, lo) = Self.packUUID(requestID)
 
+        textWriteLock.lock()
         let s = p.pointee.textSeq
         p.pointee.textSeq = (s & ~1) + 1
         OSMemoryBarrier()
@@ -158,6 +160,7 @@ final class SharedTelemetryBus: @unchecked Sendable {
         }
         OSMemoryBarrier()
         p.pointee.textSeq = (s & ~1) + 2
+        textWriteLock.unlock()
         DarwinNotifier.post(DarwinName.liveText)
     }
 
@@ -208,9 +211,10 @@ final class SharedTelemetryBus: @unchecked Sendable {
         return UUID(uuid: bytes)
     }
 
-    /// Writes audio level directly from the audio thread (<200 ns, lock-free).
+    /// Writes audio level directly from the audio thread (<300 ns, serialized against MainActor heartbeats).
     func writeLevel(_ level: Float) {
         guard let p = ensureMapped() else { return }
+        seqWriteLock.lock()
         let s = p.pointee.seq
         p.pointee.seq = (s & ~1) + 1
         OSMemoryBarrier()
@@ -218,11 +222,13 @@ final class SharedTelemetryBus: @unchecked Sendable {
         p.pointee.heartbeatUptimeMs = Self.uptimeMs()
         OSMemoryBarrier()
         p.pointee.seq = (s & ~1) + 2
+        seqWriteLock.unlock()
     }
 
     /// Writes session status and heartbeat from the host app.
     func writeHostStatus(sessionActive: Bool, phase: DictationState.Phase, level: Float? = nil) {
         guard let p = ensureMapped() else { return }
+        seqWriteLock.lock()
         let s = p.pointee.seq
         p.pointee.seq = (s & ~1) + 1
         OSMemoryBarrier()
@@ -233,6 +239,7 @@ final class SharedTelemetryBus: @unchecked Sendable {
         p.pointee.hostPID = getpid()
         OSMemoryBarrier()
         p.pointee.seq = (s & ~1) + 2
+        seqWriteLock.unlock()
     }
 
     func readSnapshot() -> TelemetrySnapshot {
@@ -339,6 +346,7 @@ struct DictationState: Codable, Equatable, Sendable {
     var sessionActive: Bool
     var sessionExpiresAt: Date?
     var phase: Phase = .idle
+    var isStreaming: Bool? = nil
     var requestID: UUID?
     var mode: DictationMode?
     var liveText = ""

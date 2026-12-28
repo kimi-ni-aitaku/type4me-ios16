@@ -62,36 +62,6 @@ enum SharedSettings {
         static let intelliSenseContext = "intelliSenseContext"
         static let keyboardClipboard = "keyboardClipboard"
         static let alwaysShowKeyboardLiveText = "alwaysShowKeyboardLiveText"
-        static let orbStyle = "orbStyle"
-    }
-
-    enum OrbStyle: String, CaseIterable, Codable, Sendable {
-        /// ChatGPT-inspired luminous cerulean sky & sunlit drifting clouds orb.
-        case skyCloud
-        /// Typeless-inspired ultra-minimal matte obsidian orb with 7 crisp bars & single halo.
-        case typelessZen
-
-        var title: String {
-            switch self {
-            case .skyCloud: return L("晴空流云", "Sky Cloud")
-            case .typelessZen: return L("极简黑曜", "Typeless Zen")
-            }
-        }
-
-        var subtitle: String {
-            switch self {
-            case .skyCloud: return L("蓝天流云 · 灵动呼吸", "Cerulean sky & clouds")
-            case .typelessZen: return L("沉静黑曜 · 七点律动", "Matte obsidian & bars")
-            }
-        }
-    }
-
-    static var orbStyle: OrbStyle {
-        get {
-            SharedContainer.defaults?.string(forKey: Key.orbStyle)
-                .flatMap(OrbStyle.init(rawValue:)) ?? .skyCloud
-        }
-        set { SharedContainer.defaults?.set(newValue.rawValue, forKey: Key.orbStyle) }
     }
 
     static var alwaysShowKeyboardLiveText: Bool {

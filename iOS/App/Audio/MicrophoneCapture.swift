@@ -3,17 +3,17 @@ import AVFoundation
 import Foundation
 import os
 
-/// Microphone capture resampled to 16 kHz mono 16-bit PCM in 200 ms (6,400 B) chunks
-/// (matching Mac `AudioCaptureEngine` and Volcengine Doubao 2.0 `audioChunkMs = 200`).
+/// Microphone capture resampled to 16 kHz mono 16-bit PCM in 60 ms (1,920 B) chunks
+/// for ultra-low-latency streaming.
 ///
 /// Audio quality & performance guarantees:
-/// - Exact-fit `AVAudioPCMBuffer` capacity matching Mac `AudioCaptureEngine` (no `+32`
-///   over-request that forces `.noDataNow` filter ringing / zero-pad pops on every buffer).
-/// - Single-pole DC blocker + 25 ms raised-cosine fade-in eliminates MEMS power-on DC step
-///   and Taptic Engine chassis impulse pops that ASR ITN otherwise hallucinates as "1".
+/// - Exact-fit ceiling `AVAudioPCMBuffer` capacity (prevents 44.1 kHz fractional drops and
+///   avoids `+32` over-request filter ringing).
+/// - Single-pole DC blocker + 15 ms raised-cosine fade-in eliminates MEMS power-on DC step
+///   and Taptic Engine chassis impulse pops.
 /// - `converter.reset()` runs at the start of every utterance for zero cross-run bleed.
-/// - RMS computed via Accelerate `vDSP_rmsqv` SIMD; audio level written straight to
-///   `SharedTelemetryBus` (`mmap`, <200 ns, zero MainActor hop).
+/// - RMS computed via Accelerate `vDSP_rmsqv` SIMD; vocal-tuned audio level written straight
+///   to `SharedTelemetryBus` (`mmap`, <200 ns, zero MainActor hop).
 final class MicrophoneCapture {
     private let logger = Logger(subsystem: "com.type4me.ios", category: "Microphone")
     private let queue = DispatchQueue(label: "com.type4me.ios.capture", qos: .userInteractive)
@@ -96,6 +96,9 @@ final class MicrophoneCapture {
             ownEngine?.stop()
             ownEngine?.reset()
             ownEngine = nil
+            if restartSilence {
+                keeper.ensureSilenceRunning()
+            }
         } else {
             keeper.stopInput(restartSilence: restartSilence)
         }
@@ -212,10 +215,10 @@ final class MicrophoneCapture {
             return
         }
 
-        // Exact capacity matching Mac `AudioCaptureEngine` — never over-request frames
-        // and never pre-assign `output.frameLength = frameCapacity`.
+        // Exact ceiling capacity prevents fractional frame loss on 44.1 kHz Bluetooth mics
+        // while avoiding `+32` over-request filter ringing.
         let frameCapacity = AVAudioFrameCount(
-            Double(buffer.frameLength) * targetFormat.sampleRate / buffer.format.sampleRate
+            ceil(Double(buffer.frameLength) * targetFormat.sampleRate / buffer.format.sampleRate)
         )
         guard frameCapacity > 0,
               let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity)
@@ -253,11 +256,18 @@ final class MicrophoneCapture {
         vDSP_rmsqv(floatScratch, 1, &rms, vDSP_Length(count))
         converterLock.unlock()
 
-        // Studio-grade speech gate (-36 dB floor .. -6 dB peak) with perceptual curve
-        // so quiet ambient room noise sits near 0.00 while spoken syllables bloom crisply.
+        // Studio speech gate (-38 dB silence floor .. -12 dB expressive peak):
+        // quiet room noise sits cleanly at 0.00, while arm's-length conversational speech
+        // blooms generously into 0.50–0.98 for vivid ChatGPT-style orb reactivity.
         let db = 20 * log10(max(rms, 0.000_01))
-        let norm = min(1, max(0, (db + 36) / 30))
-        let level = norm > 0 ? powf(norm, 1.55) : 0
+        let norm = min(1, max(0, (db + 38) / 26))
+        let level: Float
+        if norm <= 0.06 {
+            level = 0
+        } else {
+            let gated = (norm - 0.06) / 0.94
+            level = powf(gated, 0.85)
+        }
         SharedTelemetryBus.shared.writeLevel(level)
 
         queue.async { [weak self] in

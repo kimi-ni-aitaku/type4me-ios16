@@ -68,7 +68,8 @@ final class KeyboardModel: ObservableObject {
     /// Automatically flips to `false` if an empty host field ignores `setMarkedText` (e.g. UU Remote).
     @Published private(set) var inlineConfirmed = true
     @Published private(set) var alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
-    @Published private(set) var orbStyle: SharedSettings.OrbStyle = SharedSettings.orbStyle
+    @Published private(set) var keyboardModes: [DictationMode] = DictationMode.keyboardOrder
+    @Published private(set) var isStreamingASR = true
 
     /// Read directly at frame rate by `SignatureVoiceOrb` via `SharedTelemetryBus` (`mmap`).
     let meter: AudioLevelMeter = {
@@ -128,9 +129,10 @@ final class KeyboardModel: ObservableObject {
         mode = SharedSettings.selectedMode
         llmConfigured = SharedSettings.llmConfigured
         alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
-        orbStyle = SharedSettings.orbStyle
+        keyboardModes = DictationMode.keyboardOrder
         translationTarget = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
         showsTranslatePicker = false
+        if !keyboardModes.contains(mode) { mode = keyboardModes.first ?? .quick }
         if !llmConfigured, mode.usesLLM { mode = .quick }
         SharedSettings.keyboardLastSeen = Date()
         DarwinNotifier.post(DarwinName.keyboardAppeared)
@@ -221,12 +223,15 @@ final class KeyboardModel: ObservableObject {
     private func reloadSharedConfig() {
         AppLanguage.reload()
         ModeLibrary.invalidateCache()
+        KeyFeedback.reload()
         language = AppLanguage.current
         llmConfigured = SharedSettings.llmConfigured
         alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
-        orbStyle = SharedSettings.orbStyle
+        keyboardModes = DictationMode.keyboardOrder
         translationTarget = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
+        if !keyboardModes.contains(mode) { mode = keyboardModes.first ?? .quick }
         if !llmConfigured, mode.usesLLM { mode = .quick }
+        refreshReturnKey()
     }
 
     private func checkLiveness() {
@@ -294,7 +299,9 @@ final class KeyboardModel: ObservableObject {
         guard hasFullAccess, !editor.isApplying else { return }
         switch phase {
         case .idle:
-            if liveness == .ready {
+            // On `.checking` (first 0-450 ms before pong), start optimistically instead of
+            // prematurely kicking the user to the host app; the 1.2 s ack watchdog opens the app if needed.
+            if liveness == .ready || liveness == .checking {
                 editor.clearRedo()
                 syncHistoryFlags()
                 startRecording()
@@ -393,9 +400,14 @@ final class KeyboardModel: ObservableObject {
         }
         phase = .processing
         KeyFeedback.playImpact(.light)
-        let field = (correctionInFlight == nil && mode.kind == .intelliSense && controller?.proxy.documentIdentifier == startDocumentID)
-            ? editor.fieldContext(for: controller?.proxy)
-            : nil
+        // Do NOT re-read `fieldContext` if `setMarkedText` already placed live transcript into
+        // `documentContextBeforeInput`, otherwise IntelliSense receives a contaminated duplicate context.
+        let field: FieldContext? = (
+            correctionInFlight == nil
+            && !hasInlineMarkedText
+            && mode.kind == .intelliSense
+            && controller?.proxy.documentIdentifier == startDocumentID
+        ) ? editor.fieldContext(for: controller?.proxy) : nil
         _ = DictationChannel.send(KeyboardCommand(kind: .stop, requestID: requestID, field: field))
         armProcessingWatchdog(for: requestID, until: Date().addingTimeInterval(35))
     }
@@ -431,6 +443,7 @@ final class KeyboardModel: ObservableObject {
         inlineMarkedText = ""
         replacedSelectionOnStart = nil
         inlineConfirmed = true
+        isStreamingASR = true
         inlineVerifyTask?.cancel()
         phase = .idle
         liveText = ""
@@ -492,13 +505,14 @@ final class KeyboardModel: ObservableObject {
     private func clearInlineMarkedText(restoreSelection: Bool) {
         inlineVerifyTask?.cancel()
         guard hasInlineMarkedText else { return }
+        let wasConfirmed = inlineConfirmed
         hasInlineMarkedText = false
         inlineConfirmed = false
         inlineMarkedText = ""
         if let proxy = controller?.proxy, proxy.documentIdentifier == startDocumentID {
             proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
             proxy.unmarkText()
-            if restoreSelection, let prev = replacedSelectionOnStart, !prev.isEmpty {
+            if restoreSelection, wasConfirmed, let prev = replacedSelectionOnStart, !prev.isEmpty {
                 proxy.insertText(prev)
             }
         }
@@ -535,8 +549,14 @@ final class KeyboardModel: ObservableObject {
 
         switch state.phase {
         case .recording:
+            if let streaming = state.isStreaming, streaming != isStreamingASR {
+                isStreamingASR = streaming
+            }
             if !state.liveText.isEmpty { applyLiveText(state.liveText) }
         case .processing:
+            if let streaming = state.isStreaming, streaming != isStreamingASR {
+                isStreamingASR = streaming
+            }
             if !state.liveText.isEmpty { applyLiveText(state.liveText) }
             if phase != .processing { phase = .processing }
             if let deadline = state.deadlineAt {
@@ -586,8 +606,8 @@ final class KeyboardModel: ObservableObject {
                     // Zero-flicker instant commit of the live marked text already at the cursor.
                     proxy.unmarkText()
                 } else {
-                    proxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
-                    proxy.unmarkText()
+                    // In UIKit `insertText(_:)` atomically replaces active marked text in one edit transaction
+                    // (no 1-frame blank flash and preserves a single clean host undo entry).
                     proxy.insertText(text)
                 }
             } else {
@@ -784,7 +804,11 @@ final class KeyboardModel: ObservableObject {
     }
 
     func refreshClipboard() {
-        guard SharedSettings.keyboardClipboard, hasFullAccess, phase == .idle else {
+        guard SharedSettings.keyboardClipboard,
+              hasFullAccess,
+              phase == .idle,
+              !editor.isSensitive(controller?.proxy)
+        else {
             clipboardSuggestion = nil
             clipboardSuggestionCount = nil
             return

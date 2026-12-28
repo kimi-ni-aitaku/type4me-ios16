@@ -34,9 +34,13 @@ enum KeyFeedback {
         }
     }
 
-    static func prepareCrossing() { crossing.prepare() }
+    static func prepareCrossing() {
+        guard haptics else { return }
+        crossing.prepare()
+    }
 
     static func playCrossing(entering: Bool) {
+        guard haptics else { return }
         crossing.impactOccurred(intensity: entering ? 1 : 0.5)
     }
 
@@ -46,10 +50,12 @@ enum KeyFeedback {
     }
 
     static func playSelection() {
+        guard haptics else { return }
         selection.selectionChanged()
     }
 
     static func playImpact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        guard haptics else { return }
         switch style {
         case .light: light.impactOccurred()
         default: medium.impactOccurred()
@@ -57,6 +63,7 @@ enum KeyFeedback {
     }
 
     static func playSuccess() {
+        guard haptics else { return }
         notification.notificationOccurred(.success)
     }
 
@@ -147,14 +154,22 @@ struct KeyRepeat: ViewModifier {
         repeats = 1
         if swipeUp != nil { KeyFeedback.prepareCrossing() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { _ in
-            Task { @MainActor in schedule(every: 0.085) }
+            MainActor.assumeIsolated {
+                guard repeats > 0 else { return }
+                schedule(every: 0.085)
+            }
         }
     }
 
     private func schedule(every interval: TimeInterval) {
         stopTimer()
+        guard repeats > 0 else { return }
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
+                guard repeats > 0 else {
+                    stopTimer()
+                    return
+                }
                 // Throttle system sound at 25 Hz accelerated speed to avoid audio congestion.
                 let fast = accelerates && repeats > 20
                 KeyFeedback.play(feedback, throttleSound: fast && (repeats % 2 == 1))

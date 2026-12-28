@@ -258,7 +258,10 @@ struct ASRSettingsView: View {
         do {
             try ConfigStore.save(endpoint, as: .asr)
             model.configVersion += 1
-            if model.onboardingCompleted, model.micGranted, !session.isActive, AIConsent.isGranted {
+            if !AIConsent.isGranted, session.isActive {
+                session.endSession(reason: L("识别服务商已变更，请重新授权", "Speech provider changed; consent required"))
+                model.present(.aiConsent)
+            } else if model.onboardingCompleted, model.micGranted, !session.isActive, AIConsent.isGranted {
                 session.startSession(trigger: L("保存识别服务", "saved speech service"))
             }
             dismiss()
@@ -473,6 +476,10 @@ struct LLMSettingsView: View {
         do {
             try ConfigStore.save(endpoint, as: .llm)
             model.configVersion += 1
+            if !AIConsent.isGranted, model.session.isActive {
+                model.session.endSession(reason: L("处理模型服务商已变更，请重新授权", "Text model provider changed; consent required"))
+                model.present(.aiConsent)
+            }
             dismiss()
         } catch {
             saveError = error.localizedDescription

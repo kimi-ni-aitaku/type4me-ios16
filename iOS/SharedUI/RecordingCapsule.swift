@@ -27,8 +27,7 @@ final class AudioLevelMeter: @unchecked Sendable {
     }
 }
 
-/// Elastic attack/release envelope + smooth cloud-drift integrator.
-/// Drives 30 fps zero-bitmap SwiftUI layers with organic inertia.
+/// Elastic attack/release envelope for compact SwiftUI visualizers & fallback orb.
 final class WaveEnvelopeState {
     var smoothed: Double = 0
     var peakTrail: Double = 0
@@ -40,15 +39,13 @@ final class WaveEnvelopeState {
         let dt = lastTime > 0 ? min(0.06, max(0.001, now - lastTime)) : (1.0 / 30.0)
         lastTime = now
 
-        // Crisp syllable attack; calm weighted release back to stillness.
-        let rate = clamped > smoothed ? 18.0 : 9.5
+        let rate = clamped > smoothed ? 24.0 : 7.5
         smoothed += (clamped - smoothed) * (1.0 - exp(-rate * dt))
 
-        let trailRate = smoothed > peakTrail ? 7.5 : 3.8
+        let trailRate = smoothed > peakTrail ? 9.0 : 3.2
         peakTrail += (smoothed - peakTrail) * (1.0 - exp(-trailRate * dt))
 
-        // Clouds drift dreamily in silence, swirl noticeably faster when speaking.
-        driftPhase += dt * (0.45 + smoothed * 2.1)
+        driftPhase += dt * (0.36 + smoothed * 3.4)
         return (smoothed, peakTrail, driftPhase)
     }
 }
@@ -61,11 +58,12 @@ enum RecordingCaptionPhase: Equatable {
     case error(message: String)
 }
 
-/// Signature Voice Orb Renderer supporting two zero-bitmap flagship styles:
-/// 1. `.skyCloud` — ChatGPT-inspired cerulean sky & drifting sunlit pearl clouds inside a luminous sphere,
-///    built exclusively with feathered `RadialGradient` layers (ZERO `.blur()` offscreen passes, ZERO `Canvas` RAM spike!).
-/// 2. `.typelessZen` — Typeless-inspired bold matte obsidian sphere with 7 crisp high-contrast bars
-///    (resting as 7 tranquil dots when silent) and a single proportional translucent outer ring.
+/// Flagship ChatGPT Sky-Cloud Fluid Orb fused with Typeless restraint:
+/// - Real-time GPU domain-warped fBM cumulus sky dome (`SkyOrbShader.metal`) on a compact
+///   `192×192` Metal surface (~0.29 MB VRAM, 60 fps speaking / 18 fps calm drift).
+/// - At rest, a whisper-light translucent white mic icon invites touch without breaking the sky.
+/// - The instant dictation begins, the icon fades out cleanly so the pure organic sky-cloud orb
+///   swells (+24%), undulates with every spoken syllable, and blooms a single clean outer halo.
 struct SignatureVoiceOrb: View {
     enum Mood: Equatable {
         case idle
@@ -77,16 +75,16 @@ struct SignatureVoiceOrb: View {
         case processing
     }
 
-    let style: SharedSettings.OrbStyle
     let meter: AudioLevelMeter
     let mood: Mood
     let diameter: CGFloat
     let isDark: Bool
     var isCorrecting: Bool = false
     var idleSymbol: String? = nil
+    var paused: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var env = WaveEnvelopeState()
+    @State private var fallbackEnv = WaveEnvelopeState()
 
     private var isActive: Bool {
         switch mood {
@@ -96,335 +94,74 @@ struct SignatureVoiceOrb: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: isActive ? (1.0 / 30.0) : (1.0 / 15.0), paused: reduceMotion || (!isActive && style == .typelessZen))) { context in
+        // Quad is 1.44× nominal diameter so the inner sphere (~0.68..0.86 of quad) has ample
+        // room to swell +24% and bloom its soft outer sky halo without clipping.
+        let quadSize = diameter * 1.44
+
+        ZStack {
+            if SkyOrbMetalUIView.isMetalAvailable {
+                SkyOrbMetalRepresentable(
+                    meter: meter,
+                    mood: mood,
+                    isDark: isDark,
+                    reduceMotion: reduceMotion,
+                    paused: paused
+                )
+                .frame(width: quadSize, height: quadSize)
+            } else {
+                fallbackSkyOrb(quadSize: quadSize)
+            }
+
+            // Whisper-light idle emblem — fades completely away on recording so the pure
+            // ChatGPT sky-cloud fluid orb owns the stage unobstructed!
+            Image(systemName: idleSymbol ?? (mood == .needsApp ? "mic" : (isCorrecting ? "pencil" : "mic.fill")))
+                .font(.system(size: diameter * 0.29, weight: .medium))
+                .foregroundStyle(
+                    mood == .needsApp
+                        ? (isDark ? Color.white.opacity(0.85) : Color(hex: 0x111214).opacity(0.75))
+                        : Color.white.opacity(0.94)
+                )
+                .shadow(color: Color(hex: 0x3B69D8).opacity(mood == .needsApp ? 0 : 0.28), radius: 5, y: 1)
+                .opacity(isActive ? 0 : 1)
+                .scaleEffect(isActive ? 0.62 : 1)
+                .animation(.easeOut(duration: 0.18), value: isActive)
+                .t4SymbolReplace()
+        }
+        .frame(width: quadSize, height: quadSize)
+        .allowsHitTesting(false)
+    }
+
+    /// Graceful pure-SwiftUI fallback if Metal is unavailable (e.g. headless CI simulator).
+    private func fallbackSkyOrb(quadSize: CGFloat) -> some View {
+        TimelineView(.animation(minimumInterval: isActive ? (1.0 / 30.0) : (1.0 / 15.0), paused: reduceMotion || paused)) { context in
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
             let raw: Double = {
                 if reduceMotion || !isActive { return 0 }
-                if mood == .processing { return 0.28 + 0.14 * sin(t * 3.8) }
+                if mood == .processing { return 0.26 + 0.14 * sin(t * 3.8) }
                 return Double(meter.current)
             }()
-            let state = reduceMotion
-                ? (energy: isActive ? 0.16 : 0, trail: isActive ? 0.16 : 0, drift: 0)
-                : env.step(target: raw, now: t)
+            let s = reduceMotion ? (energy: 0.0, trail: 0.0, drift: 0.0) : fallbackEnv.step(target: raw, now: t)
+            let liveDiameter = diameter * (1.0 + CGFloat(s.energy) * 0.22)
+            let haloExtra = 10 + CGFloat(s.trail) * 34
+            let topColor: Color = mood == .cancel ? Color(hex: 0xFB7185) : (mood == .lock ? Color(hex: 0x34D399) : Color(hex: 0x7BA9FF))
+            let botColor: Color = mood == .cancel ? Color(hex: 0xFDA4AF) : (mood == .lock ? Color(hex: 0xA7F3D0) : Color(hex: 0xD2E4FF))
 
-            switch style {
-            case .skyCloud:
-                skyCloudBody(t: t, energy: state.energy, trail: state.trail, drift: state.drift)
-            case .typelessZen:
-                typelessZenBody(t: t, energy: state.energy, trail: state.trail)
-            }
-        }
-    }
-
-    // MARK: - Style 1: Sky Cloud (ChatGPT Luminous Cerulean Sky & Drifting Sunlit Clouds)
-
-    private func skyCloudBody(t: TimeInterval, energy: Double, trail: Double, drift: Double) -> some View {
-        let colors = skyColors
-        let liveDiameter = diameter + (isActive ? CGFloat(energy) * 7 : 0)
-        // Single refined atmospheric halo ring — whisper-subtle when silent, blooms proportionally on speech
-        let haloExtra: CGFloat = isActive ? (10 + CGFloat(trail) * 30) : 6
-        let haloOpacity: Double = isActive ? (0.14 + trail * 0.24) : 0.10
-
-        return ZStack {
-            // Outer atmospheric sky halo (Typeless-grade single clean ring discipline)
-            if mood != .needsApp {
-                Circle()
-                    .fill(colors.halo.opacity(haloOpacity))
-                    .frame(width: liveDiameter + haloExtra, height: liveDiameter + haloExtra)
-            }
-
-            // Core spherical sky dome + feathered sunlit cloud wisps (zero .blur(), zero Canvas!)
             ZStack {
-                if mood == .needsApp {
+                if mood != .needsApp {
                     Circle()
-                        .fill(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
-                } else {
-                    // Base cerulean-to-periwinkle diagonal sky gradient
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [colors.skyTop, colors.skyMid, colors.skyBottom],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-
-                    // Cloud Layer 1: large diagonal sunlit cumulus bank sweeping across upper-right
-                    cloudWisp(
-                        color: colors.cloudBright,
-                        opacity: 0.72 + energy * 0.20,
-                        width: liveDiameter * 1.15,
-                        height: liveDiameter * 0.78,
-                        x: CGFloat(cos(drift * 0.55)) * liveDiameter * 0.18 + liveDiameter * 0.10,
-                        y: CGFloat(sin(drift * 0.42)) * liveDiameter * 0.14 - liveDiameter * 0.12,
-                        angle: .degrees(-24 + sin(drift * 0.35) * 14)
-                    )
-
-                    // Cloud Layer 2: soft pearl-white drifting veil across lower-left
-                    cloudWisp(
-                        color: colors.cloudSoft,
-                        opacity: 0.64 + trail * 0.22,
-                        width: liveDiameter * 1.05,
-                        height: liveDiameter * 0.68,
-                        x: -CGFloat(sin(drift * 0.48 + 1.1)) * liveDiameter * 0.20 - liveDiameter * 0.08,
-                        y: CGFloat(cos(drift * 0.52 + 0.5)) * liveDiameter * 0.14 + liveDiameter * 0.16,
-                        angle: .degrees(18 + cos(drift * 0.32) * 12)
-                    )
-
-                    // Cloud Layer 3: deep cerulean pocket creating realistic sky depth contrast
-                    cloudWisp(
-                        color: colors.skyDepth,
-                        opacity: 0.45 + (1 - energy) * 0.18,
-                        width: liveDiameter * 0.88,
-                        height: liveDiameter * 0.72,
-                        x: CGFloat(sin(drift * 0.38 + 2.2)) * liveDiameter * 0.22,
-                        y: -CGFloat(cos(drift * 0.44 + 1.4)) * liveDiameter * 0.20,
-                        angle: .degrees(35)
-                    )
-
-                    // Cloud Layer 4: sunlit pearl vocal core blooming gently when speaking or processing
-                    if isActive {
-                        RadialGradient(
-                            colors: [
-                                Color.white.opacity(mood == .processing ? 0.58 : (0.16 + energy * 0.58)),
-                                Color.white.opacity(0.08 + energy * 0.16),
-                                .clear,
-                            ],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: liveDiameter * (0.34 + CGFloat(energy) * 0.22)
-                        )
-                    }
-
-                    // 3D optical specular rim sheen (top-left sunlight + subtle bottom sky bounce)
-                    Circle()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.62),
-                                    Color.white.opacity(0.14),
-                                    colors.skyBottom.opacity(0.30),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1.2
-                        )
+                        .fill(topColor.opacity(0.14 + s.trail * 0.28))
+                        .frame(width: liveDiameter + haloExtra, height: liveDiameter + haloExtra)
                 }
-            }
-            .frame(width: liveDiameter, height: liveDiameter)
-            .clipShape(Circle())
-            .shadow(color: colors.shadow.opacity(isDark ? 0.36 : 0.22), radius: isActive ? 18 : 12, y: 5)
-
-            // Foreground emblem: crisp white mic at idle, delicate 7-bar Typeless-grade wave when active
-            if isActive {
-                sevenBarWaveform(
-                    t: t,
-                    energy: energy,
-                    processing: mood == .processing,
-                    barColor: Color.white.opacity(0.95),
-                    barWidth: 3.8,
-                    spacing: 4.8,
-                    maxHeight: liveDiameter * 0.34
-                )
-                .shadow(color: colors.skyDepth.opacity(0.32), radius: 3, y: 1)
-            } else {
-                Image(systemName: idleSymbol ?? (mood == .needsApp ? "mic" : (isCorrecting ? "pencil" : "mic.fill")))
-                    .font(.system(size: diameter * 0.31, weight: .medium))
-                    .foregroundStyle(mood == .needsApp ? (isDark ? Color.white : Color(hex: 0x111214)) : Color.white)
-                    .shadow(color: colors.skyDepth.opacity(mood == .needsApp ? 0 : 0.28), radius: 4, y: 1)
-                    .t4SymbolReplace()
-            }
-        }
-    }
-
-    private func cloudWisp(
-        color: Color,
-        opacity: Double,
-        width: CGFloat,
-        height: CGFloat,
-        x: CGFloat,
-        y: CGFloat,
-        angle: Angle
-    ) -> some View {
-        Ellipse()
-            .fill(
-                RadialGradient(
-                    stops: [
-                        .init(color: color.opacity(opacity), location: 0),
-                        .init(color: color.opacity(opacity * 0.55), location: 0.45),
-                        .init(color: color.opacity(opacity * 0.14), location: 0.78),
-                        .init(color: .clear, location: 1),
-                    ],
-                    center: .center,
-                    startRadius: 0,
-                    endRadius: max(width, height) * 0.5
-                )
-            )
-            .frame(width: width, height: height)
-            .rotationEffect(angle)
-            .offset(x: x, y: y)
-    }
-
-    private var skyColors: (skyTop: Color, skyMid: Color, skyBottom: Color, skyDepth: Color, cloudBright: Color, cloudSoft: Color, halo: Color, shadow: Color) {
-        switch mood {
-        case .cancel:
-            return (
-                Color(hex: 0xF43F5E), Color(hex: 0xFB7185), Color(hex: 0xFDA4AF),
-                Color(hex: 0xE11D48), Color(hex: 0xFFF1F2), Color(hex: 0xFFE4E6),
-                Color(hex: 0xFB7185), Color(hex: 0xE11D48)
-            )
-        case .lock:
-            return (
-                Color(hex: 0x10B981), Color(hex: 0x34D399), Color(hex: 0xA7F3D0),
-                Color(hex: 0x059669), Color(hex: 0xFFFFFF), Color(hex: 0xECFDF5),
-                Color(hex: 0x34D399), Color(hex: 0x059669)
-            )
-        default:
-            // Signature ChatGPT Cerulean Sky & Pearl Clouds
-            return isDark ? (
-                Color(hex: 0x4F83F1), Color(hex: 0x7BA9FF), Color(hex: 0xBFD7FF),
-                Color(hex: 0x3B69D8), Color(hex: 0xFFFFFF), Color(hex: 0xE5F0FF),
-                Color(hex: 0x7BA9FF), Color(hex: 0x3B69D8)
-            ) : (
-                Color(hex: 0x6CA4FF), Color(hex: 0x9BC3FF), Color(hex: 0xD2E4FF),
-                Color(hex: 0x5B8FF9), Color(hex: 0xFFFFFF), Color(hex: 0xF0F6FF),
-                Color(hex: 0x85B6FF), Color(hex: 0x6296F5)
-            )
-        }
-    }
-
-    // MARK: - Style 2: Typeless Zen (Faithful Minimalist Obsidian + 7 Crisp Bars + Single Halo)
-
-    private func typelessZenBody(t: TimeInterval, energy: Double, trail: Double) -> some View {
-        let fill: Color = {
-            switch mood {
-            case .cancel: return isDark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626)
-            case .lock: return isDark ? Color(hex: 0x34D399) : Color(hex: 0x16A34A)
-            case .needsApp: return isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
-            default: return isDark ? Color(hex: 0x1E1F24) : Color(hex: 0x0D0E10)
-            }
-        }()
-
-        // Exact Typeless restraint: zero ring when silent; single smooth proportional grey ring on speech!
-        let haloExtra: CGFloat = isActive ? (CGFloat(trail) * 42) : 0
-        let haloColor: Color = {
-            if mood == .cancel { return Color(hex: 0xEF4444).opacity(0.24) }
-            if mood == .lock { return Color(hex: 0x10B981).opacity(0.24) }
-            return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.085)
-        }()
-
-        return ZStack {
-            if isActive, haloExtra > 2 {
                 Circle()
-                    .fill(haloColor)
-                    .frame(width: diameter + haloExtra, height: diameter + haloExtra)
-            }
-
-            Circle()
-                .fill(fill)
-                .frame(width: diameter, height: diameter)
-                .overlay(
-                    Circle().strokeBorder(
-                        isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.05),
-                        lineWidth: 0.75
+                    .fill(
+                        mood == .needsApp
+                            ? LinearGradient(colors: [Color.gray.opacity(0.25), Color.gray.opacity(0.18)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                            : LinearGradient(colors: [topColor, botColor, Color.white.opacity(0.92)], startPoint: .bottomTrailing, endPoint: .topLeading)
                     )
-                )
-                .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.14), radius: 10, y: 4)
-
-            if isActive {
-                sevenBarWaveform(
-                    t: t,
-                    energy: energy,
-                    processing: mood == .processing,
-                    barColor: .white,
-                    barWidth: 4.0,
-                    spacing: 5.0,
-                    maxHeight: diameter * 0.36
-                )
-            } else {
-                Image(systemName: idleSymbol ?? (mood == .needsApp ? "mic" : (isCorrecting ? "pencil" : "mic.fill")))
-                    .font(.system(size: diameter * 0.30, weight: .medium))
-                    .foregroundStyle(mood == .needsApp ? (isDark ? Color.white : Color(hex: 0x111214)) : Color.white)
-                    .t4SymbolReplace()
+                    .frame(width: liveDiameter, height: liveDiameter)
             }
+            .frame(width: quadSize, height: quadSize)
         }
-    }
-
-    // MARK: - Typeless-Proportioned 7-Dot / 7-Bar Waveform (Tranquil Dots in Silence -> Crisp Bars on Speech)
-
-    private func sevenBarWaveform(
-        t: TimeInterval,
-        energy: Double,
-        processing: Bool,
-        barColor: Color,
-        barWidth: CGFloat,
-        spacing: CGFloat,
-        maxHeight: CGFloat
-    ) -> some View {
-        let count = 7
-        let center = Double(count - 1) / 2.0
-        return HStack(spacing: spacing) {
-            ForEach(0..<count, id: \.self) { i in
-                let norm = (Double(i) - center) / center
-                let dist = abs(norm)
-                let bell = exp(-dist * dist * 1.15)
-                let h: CGFloat = {
-                    if processing {
-                        let wave = 0.5 + 0.5 * sin(t * 5.4 - Double(i) * 0.75)
-                        return max(barWidth, barWidth + maxHeight * 0.42 * CGFloat(bell * wave))
-                    }
-                    // When quiet (energy ~ 0): rests as 7 razor-crisp still circular dots (height == barWidth)!
-                    if energy < 0.025 {
-                        return barWidth
-                    }
-                    let primary = 0.48 + 0.52 * sin(t * 10.6 - dist * 2.6 + Double(i % 3) * 0.85)
-                    let secondary = 0.50 + 0.50 * cos(t * 6.4 + norm * 2.3)
-                    let motion = 0.65 * primary + 0.35 * secondary
-                    return max(barWidth, barWidth + (maxHeight - barWidth) * CGFloat(bell * energy * motion))
-                }()
-                Capsule(style: .continuous)
-                    .fill(barColor)
-                    .frame(width: barWidth, height: h)
-            }
-        }
-        .frame(height: maxHeight)
-    }
-}
-
-/// Subtle ambient sky-mist glow behind the keyboard ONLY while `.skyCloud` is active.
-/// Pure GPU-composited `RadialGradient` (zero `Canvas`, zero `.blur()`).
-struct SkyAtmosphereBackdrop: View {
-    let meter: AudioLevelMeter
-    let mood: SignatureVoiceOrb.Mood
-    let isDark: Bool
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var env = WaveEnvelopeState()
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
-            let raw = mood == .processing ? (0.24 + 0.10 * sin(t * 3.4)) : Double(meter.current)
-            let state = reduceMotion ? (energy: 0.12, trail: 0.12, drift: 0) : env.step(target: raw, now: t)
-
-            let tint: Color = {
-                switch mood {
-                case .cancel: return Color(hex: 0xFB7185)
-                case .lock: return Color(hex: 0x34D399)
-                default: return Color(hex: isDark ? 0x60A5FA : 0x7CB0FF)
-                }
-            }()
-            let alpha = isDark ? (0.10 + state.trail * 0.18) : (0.12 + state.trail * 0.20)
-
-            RadialGradient(
-                colors: [tint.opacity(alpha), tint.opacity(alpha * 0.35), .clear],
-                center: UnitPoint(x: 0.5, y: 0.48),
-                startRadius: 20,
-                endRadius: 175 + CGFloat(state.trail) * 55
-            )
-        }
-        .allowsHitTesting(false)
     }
 }
 
@@ -500,151 +237,96 @@ struct RecordingCaption: View {
                         .foregroundStyle(secondaryColor)
                         .transition(.opacity)
                 case .done(let message):
-                    feedback(message, symbol: "checkmark.circle.fill", tint: Ink.forest)
-                        .t4BlurReplaceTransition()
+                    Label(message, systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Ink.forest)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 case .error(let message):
-                    feedback(message, symbol: "exclamationmark.circle.fill", tint: Ink.vermilion)
+                    Label(message, systemImage: "exclamationmark.circle.fill")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Ink.coral)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
                         .transition(.opacity)
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 20)
-        .animation(.easeInOut(duration: 0.16), value: kind)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
-        .accessibilityAddTraits(.updatesFrequently)
+        .frame(maxWidth: .infinity)
+        .animation(.easeOut(duration: 0.16), value: phase)
     }
 
     private var transcript: (text: String, processing: Bool)? {
         switch phase {
-        case .recording(let text, _) where !text.isEmpty: return (text, false)
-        case .processing(let text, _) where !text.isEmpty: return (text, true)
-        default: return nil
-        }
-    }
-
-    private func feedback(_ message: String, symbol: String, tint: Color) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(tint)
-            Text(message)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(inkColor)
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
-                .minimumScaleFactor(0.85)
-        }
-    }
-
-    private var kind: Int {
-        switch phase {
-        case .recording(let t, _): return t.isEmpty ? 0 : 1
-        case .processing(let t, _): return t.isEmpty ? 2 : 3
-        case .done: return 4
-        case .error: return 5
-        }
-    }
-
-    private var accessibilityText: String {
-        switch phase {
-        case .recording(let t, _): return t.isEmpty ? L("正在倾听", "Listening") : t
-        case .processing(let t, let label): return t.isEmpty ? label : "\(label)：\(t)"
-        case .done(let msg), .error(let msg): return msg
+        case .recording(let text, _) where !text.isEmpty:
+            return (text, false)
+        case .processing(let text, _) where !text.isEmpty:
+            return (text, true)
+        default:
+            return nil
         }
     }
 }
 
-/// Auto-scrolling live transcript fallback (used during selection correction or UU Remote / ToDesk).
+/// Live transcript ticker with gentle tail-bloom typography and smooth horizontal scroll.
 private struct TranscriptRoll: View {
     let text: String
     let processing: Bool
     let inkColor: Color
     let secondaryColor: Color
 
-    @State private var measuredHeight: CGFloat = 0
-
-    private var isMultiLineCandidate: Bool {
-        text.count > 16 || text.contains("\n")
-    }
+    private let tailID = "tail"
+    private let fade: CGFloat = 22
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: isMultiLineCandidate ? .leading : .center, spacing: 0) {
-                    BloomingInkText(text: text, color: processing ? secondaryColor : inkColor)
-                        .font(.system(size: 15, weight: .medium))
-                        .lineSpacing(3)
-                        .multilineTextAlignment(isMultiLineCandidate ? .leading : .center)
-                        .frame(maxWidth: .infinity, alignment: isMultiLineCandidate ? .leading : .center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 8)
-                        .padding(.bottom, 6)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear
-                                    .onAppear { measuredHeight = geo.size.height }
-                                    .onChange(of: geo.size.height) { newH in
-                                        guard abs(newH - measuredHeight) > 0.5 else { return }
-                                        measuredHeight = newH
-                                    }
-                            }
-                        )
-
-                    Color.clear
-                        .frame(height: 1)
-                        .id("transcript-bottom")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    BloomingInkText(
+                        text: text,
+                        color: processing ? secondaryColor : inkColor
+                    )
+                    .font(.system(size: 16.5, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+                    Color.clear.frame(width: 1, height: 1).id(tailID)
                 }
+                .padding(.horizontal, fade + 8)
             }
-            .onAppear {
-                proxy.scrollTo("transcript-bottom", anchor: .bottom)
-            }
-            .t4OnChange(of: text) { _, _ in
-                DispatchQueue.main.async {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                    }
+            .mask(
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: fade)
+                    Rectangle().fill(.black)
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: fade)
                 }
-            }
-            .t4OnChange(of: measuredHeight) { oldH, newH in
-                guard newH > oldH else { return }
-                DispatchQueue.main.async {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                    }
-                }
-            }
-        }
-        .mask {
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .black, location: 0.22),
-                    .init(color: .black, location: 1),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
             )
+            .t4OnChange(of: text) { _, _ in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    proxy.scrollTo(tailID, anchor: .trailing)
+                }
+            }
+            .onAppear { proxy.scrollTo(tailID, anchor: .trailing) }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
     }
 }
 
+/// Smoothly fades in newly streamed characters at the tail of the live transcript.
 private struct BloomingInkText: View {
     let text: String
     let color: Color
 
+    @State private var settledCount = 0
+    @State private var bloomStart = Date.distantPast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var settledCount = Int.max
-    @State private var arrivedAt = Date.distantPast
-    @State private var blooming = false
-
-    private static let duration: Double = 0.24
-    private static let maxBloomChars = 12
+    private let bloomDuration: TimeInterval = 0.24
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !blooming)) { context in
-            let progress = min(1, max(0, context.date.timeIntervalSince(arrivedAt) / Self.duration))
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || settledCount >= text.count)) { ctx in
+            let progress = min(1, max(0, ctx.date.timeIntervalSince(bloomStart) / bloomDuration))
             let split = text.index(text.startIndex, offsetBy: min(settledCount, text.count))
             let settled = Text(verbatim: String(text[..<split])).foregroundColor(color)
             let fresh = Text(verbatim: String(text[split...])).foregroundColor(color.opacity(0.38 + 0.62 * progress))
@@ -652,15 +334,26 @@ private struct BloomingInkText: View {
             settled + fresh
         }
         .t4OnChange(of: text) { old, new in
-            guard !reduceMotion else { return }
-            settledCount = max(old.commonPrefix(with: new).count, max(0, new.count - Self.maxBloomChars))
-            arrivedAt = .now
-            blooming = true
+            let shared = commonPrefixCount(old, new)
+            if shared < new.count {
+                settledCount = shared
+                bloomStart = Date()
+            } else {
+                settledCount = new.count
+            }
         }
-        .task(id: arrivedAt) {
-            guard blooming else { return }
-            try? await Task.sleep(for: .milliseconds(280))
-            if !Task.isCancelled { blooming = false }
+        .onAppear { settledCount = text.count }
+    }
+
+    private func commonPrefixCount(_ a: String, _ b: String) -> Int {
+        var count = 0
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ia < a.endIndex, ib < b.endIndex, a[ia] == b[ib] {
+            count += 1
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
         }
+        return count
     }
 }

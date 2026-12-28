@@ -22,18 +22,14 @@ enum SettingsRoute: Hashable {
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var session: VoiceSession
-    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var modes = ModeStore.shared
     @ObservedObject private var appIcon = AppIconStore.shared
-
-    @State private var previewMeter = AudioLevelMeter()
 
     @State private var timeout = AppSettings.sessionTimeoutMinutes
     @State private var keyHaptics = SharedSettings.keyHaptics
     @State private var keySounds = SharedSettings.keySounds
     @State private var keyboardClipboard = SharedSettings.keyboardClipboard
     @State private var alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
-    @State private var orbStyle = SharedSettings.orbStyle
     @State private var intelliSenseContext = SharedSettings.intelliSenseContext
     @State private var language = AppLanguage.override?.rawValue ?? "system"
     @State private var cjkSpacing = TextOutputSettings.cjkSpacing
@@ -248,16 +244,23 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             EditorialSectionHeader(title: L("键盘体验", "Keyboard"))
             VStack(spacing: 0) {
-                orbStylePickerRow
-                Hairline()
                 toggleRow(L("按键震动", "Key Haptics"), isOn: $keyHaptics)
-                    .t4OnChange(of: keyHaptics) { _, on in SharedSettings.keyHaptics = on }
+                    .t4OnChange(of: keyHaptics) { _, on in
+                        SharedSettings.keyHaptics = on
+                        DarwinNotifier.post(DarwinName.configChanged)
+                    }
                 Hairline()
                 toggleRow(L("按键音", "Key Sounds"), isOn: $keySounds)
-                    .t4OnChange(of: keySounds) { _, on in SharedSettings.keySounds = on }
+                    .t4OnChange(of: keySounds) { _, on in
+                        SharedSettings.keySounds = on
+                        DarwinNotifier.post(DarwinName.configChanged)
+                    }
                 Hairline()
                 toggleRow(L("剪贴板快捷粘贴", "Clipboard Quick Paste"), isOn: $keyboardClipboard)
-                    .t4OnChange(of: keyboardClipboard) { _, on in SharedSettings.keyboardClipboard = on }
+                    .t4OnChange(of: keyboardClipboard) { _, on in
+                        SharedSettings.keyboardClipboard = on
+                        DarwinNotifier.post(DarwinName.configChanged)
+                    }
                 Hairline()
                 toggleRow(L("键盘内常驻实时字幕（远程控屏推荐）", "Always Show Caption in Keyboard"), isOn: $alwaysShowKeyboardLiveText)
                 .t4OnChange(of: alwaysShowKeyboardLiveText) { _, on in
@@ -305,76 +308,6 @@ struct SettingsView: View {
         }
     }
 
-    private var orbStylePickerRow: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(L("语音球动效风格", "Voice Orb Style"))
-                    .font(.system(size: 15.5, weight: .medium))
-                    .foregroundStyle(Ink.primary)
-                Spacer()
-                Text(orbStyle.title)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(Ink.secondary)
-            }
-
-            HStack(spacing: 10) {
-                ForEach(SharedSettings.OrbStyle.allCases, id: \.self) { style in
-                    let selected = orbStyle == style
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
-                            orbStyle = style
-                        }
-                        SharedSettings.orbStyle = style
-                        DarwinNotifier.post(DarwinName.configChanged)
-                    } label: {
-                        VStack(spacing: 9) {
-                            SignatureVoiceOrb(
-                                style: style,
-                                meter: previewMeter,
-                                mood: style == .skyCloud ? .idle : .locked,
-                                diameter: 54,
-                                isDark: colorScheme == .dark
-                            )
-                            .frame(width: 68, height: 68)
-                            .allowsHitTesting(false)
-
-                            VStack(spacing: 2) {
-                                HStack(spacing: 4) {
-                                    Text(style.title)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(Ink.primary)
-                                    if selected {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(Ink.cobalt)
-                                    }
-                                }
-                                Text(style.subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Ink.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .padding(.horizontal, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(selected ? Ink.cobaltSoft.opacity(0.65) : Ink.paper)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(selected ? Ink.cobalt : Ink.hairline, lineWidth: selected ? 1.5 : 0.75)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-    }
-
     private var standbyAndPrivacySection: some View {
         VStack(alignment: .leading, spacing: 8) {
             EditorialSectionHeader(title: L("后台与隐私", "Standby & Privacy"))
@@ -385,10 +318,16 @@ struct SettingsView: View {
                     Text(L("4 小时", "4 hours")).tag(240)
                     Text(L("一直待命", "Always On")).tag(0)
                 }
-                .t4OnChange(of: timeout) { _, mins in AppSettings.sessionTimeoutMinutes = mins }
+                .t4OnChange(of: timeout) { _, mins in
+                    AppSettings.sessionTimeoutMinutes = mins
+                    session.refreshIdleTimeout()
+                }
                 Hairline()
                 toggleRow(L("读取输入框上下文", "Read Field Context"), isOn: $intelliSenseContext)
-                    .t4OnChange(of: intelliSenseContext) { _, on in SharedSettings.intelliSenseContext = on }
+                    .t4OnChange(of: intelliSenseContext) { _, on in
+                        SharedSettings.intelliSenseContext = on
+                        DarwinNotifier.post(DarwinName.configChanged)
+                    }
                 if !AppSettings.aiConsentKeys.isEmpty {
                     Hairline()
                     Button(role: .destructive) { model.revokeAIConsent() } label: {
@@ -472,7 +411,7 @@ struct SettingsView: View {
     private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
         Toggle(title, isOn: isOn)
             .font(.system(size: 15.5))
-            .tint(Ink.primary)
+            .tint(Ink.forest)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
     }

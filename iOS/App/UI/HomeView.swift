@@ -576,14 +576,13 @@ struct SessionStartedView: View {
             Spacer()
             VStack(spacing: 20) {
                 SignatureVoiceOrb(
-                    style: SharedSettings.orbStyle,
                     meter: idleMeter,
                     mood: .idle,
                     diameter: 96,
                     isDark: colorScheme == .dark,
                     idleSymbol: "checkmark"
                 )
-                .frame(width: 116, height: 116)
+                .frame(width: 138, height: 138)
                 Text(L("后台语音引擎已就绪", "Voice Engine Armed"))
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(Ink.primary)

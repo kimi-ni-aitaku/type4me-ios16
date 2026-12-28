@@ -174,6 +174,11 @@ final class AudioSessionKeeper {
         }
     }
 
+    func ensureSilenceRunning() {
+        guard isActive, !player.isPlaying else { return }
+        try? startSilence()
+    }
+
     @objc private func handleInterruption(_ note: Notification) {
         guard let info = note.userInfo,
               let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -193,6 +198,7 @@ final class AudioSessionKeeper {
             var resumed = false
             do {
                 try AVAudioSession.sharedInstance().setActive(true)
+                player.stop()
                 try startSilence()
                 resumed = true
             } catch {
@@ -219,6 +225,9 @@ final class AudioSessionKeeper {
     }
 
     @objc private func handleMediaReset(_ note: Notification) {
+        engine.stop()
+        engine = AVAudioEngine()
+        player = AVAudioPlayerNode()
         isGraphReady = false
         isInputAttached = false
         guard isActive else { return }
