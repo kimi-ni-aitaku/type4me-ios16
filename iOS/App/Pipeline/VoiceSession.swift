@@ -416,10 +416,7 @@ final class VoiceSession: ObservableObject {
                 case .transcript(let transcript):
                     let rawDisplay = transcript.displayText
                     guard !ASRRecognitionMode.isBatchRecordingPlaceholder(rawDisplay) else { break }
-                    let cleaned = Self.sanitizeASRTranscript(rawDisplay, isFinal: transcript.isFinal)
-                    if cleaned != rawDisplay {
-                        self.log.add(L("已过滤语音识别尾部异常字符", "Filtered stray ASR tail artifact"))
-                    }
+                    let cleaned = Self.sanitizeASRTranscript(transcript)
                     if !cleaned.isEmpty || (!run.isStreaming && transcript.isFinal) {
                         run.transcript = cleaned
                         run.latestIsFinal = transcript.isFinal
@@ -488,10 +485,7 @@ final class VoiceSession: ObservableObject {
         await run.client?.disconnect()
 
         let effective = (!run.isStreaming && !run.latestIsFinal) ? "" : run.transcript
-        let raw = Self.sanitizeASRTranscript(
-            effective.trimmingCharacters(in: .whitespacesAndNewlines),
-            isFinal: true
-        )
+        let raw = Self.sanitizeFinalText(effective.trimmingCharacters(in: .whitespacesAndNewlines))
 
         if raw.isEmpty {
             let message = run.asrError ?? L("没有听到内容", "Didn't hear anything")
@@ -659,27 +653,84 @@ final class VoiceSession: ObservableObject {
         state.rememberedHotword = nil
     }
 
-    /// Cleans two real-world streaming ASR artifacts without ever harming valid numbers:
+    /// Cleans two real-world Doubao 2.0 streaming ASR artifacts without harming valid numbers:
     /// 1. Collapses stray ASCII spaces inserted between adjacent CJK characters/punctuation.
-    /// 2. Strips a phantom trailing `"1"` emitted by Doubao 2.0 ITN on tail breath/clicks
-    ///    immediately after Chinese sentence particles or punctuation (e.g. `"对应的1"`, `"好的。1"`),
-    ///    while preserving valid numerals (`"第1"`, `"选1"`, `"加1"`, `"v2.1"`, `"101"`, etc.).
-    private static func sanitizeASRTranscript(_ text: String, isFinal: Bool) -> String {
-        guard !text.isEmpty else { return text }
-        var s = collapseCJKSpaces(text)
-        if s.hasSuffix("1"), s.count >= 2 {
-            let prev = s[s.index(before: s.index(before: s.endIndex))]
-            if Self.phantomOnePredecessors.contains(prev) {
-                s.removeLast()
+    /// 2. Suppresses the phantom trailing `"1"` emitted by Doubao 2.0's streaming first-pass
+    ///    (`enable_itn: true`) when trailing breath / vocal-fry / click noise is decoded as `"一" -> "1"`.
+    ///    - During live streaming (`!isFinal`): if `partialText` itself is solely `"1"` or the tail
+    ///      ends with an isolated `"1"` (optionally followed by whitespace or CJK end-punctuation)
+    ///      immediately after a non-numeric CJK character or punctuation, hide it from live preview.
+    ///      If the speaker continues with real digits (`"10"`, `"123"`), the next frame shows them immediately.
+    ///    - On final (`isFinal`): preserves confirmed real numbers while still stripping an isolated
+    ///      trailing `"1"` after Chinese structural particles or punctuation (`"对应的1"`, `"好的。1"`).
+    private static func sanitizeASRTranscript(_ transcript: RecognitionTranscript) -> String {
+        let raw = transcript.displayText
+        guard !raw.isEmpty else { return raw }
+        var s = collapseCJKSpaces(raw)
+
+        if !transcript.isFinal {
+            // Case A: brand-new unconfirmed utterance that is solely a stray "1"
+            let trimmedPartial = transcript.partialText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedPartial == "1", !transcript.confirmedSegments.isEmpty {
+                let confirmed = collapseCJKSpaces(transcript.confirmedSegments.joined())
+                if !confirmed.isEmpty { return confirmed }
             }
+            // Case B: live tail ends with a phantom isolated "1" (or "1。" / "1 ") after non-numeric CJK
+            s = stripLivePhantomTrailingOne(s)
+            return s
         }
-        return isFinal ? s.trimmingCharacters(in: .whitespacesAndNewlines) : s
+
+        return sanitizeFinalText(s.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    private static func sanitizeFinalText(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var s = collapseCJKSpaces(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasSuffix("1"), s.count >= 2 {
+            let beforeOne = s[..<s.index(before: s.endIndex)].trimmingCharacters(in: .whitespaces)
+            if let prev = beforeOne.last, Self.finalPhantomOnePredecessors.contains(prev) {
+                s = beforeOne
+            }
+        }
+        return s
+    }
+
+    private static func stripLivePhantomTrailingOne(_ text: String) -> String {
+        var core = text.trimmingCharacters(in: .whitespaces)
+        var trailingPunct = ""
+        if let last = core.last, "。，！？、".contains(last) {
+            trailingPunct = String(core.removeLast())
+            core = core.trimmingCharacters(in: .whitespaces)
+        }
+        if core == "1" { return "" }
+        guard core.hasSuffix("1"), core.count >= 2 else { return text }
+        let withoutOne = core[..<core.index(before: core.endIndex)].trimmingCharacters(in: .whitespaces)
+        guard let prev = withoutOne.last, let prevScalar = prev.unicodeScalars.last else { return text }
+
+        // Keep real numbers: digits, Latin letters, decimal/math symbols, or Chinese numeric/ordinal cues.
+        if prev.isASCII && (prev.isNumber || prev.isLetter || ".,+-*/=:#vV@([{\"'-".contains(prev)) {
+            return text
+        }
+        if Self.numericIntroducers.contains(prev) {
+            return text
+        }
+        if CJKAwareJoiner.isCJK(prevScalar) {
+            return withoutOne + trailingPunct
+        }
+        return text
+    }
+
+    /// Chinese characters that legitimately introduce a trailing numeral `"1"` (ordinals, counts, dates, units).
+    private static let numericIntroducers: Set<Character> = Set(
+        "第前选加减乘除等约超满差剩破近达至到从共有买要给按打点拨输写填" +
+        "步骤条项号级层次数名位组区楼排列行页集季章节题例款代型式卷图表版" +
+        "分秒年月日时周天元块毛角万千百十零一二三四五六七八九两每排"
+    )
+
     /// Chinese structural particles & full-width punctuation that cannot validly
-    /// precede a bare trailing Arabic digit `"1"` at the end of a spoken clause.
-    private static let phantomOnePredecessors: Set<Character> = Set(
-        "，。！？、；：…的了呢吧啊吗呀嘛哦嗯哈啦呗哎哟哇哦"
+    /// precede a bare trailing Arabic digit `"1"` in finalized dictation.
+    private static let finalPhantomOnePredecessors: Set<Character> = Set(
+        "，。！？、；：…的了呢吧啊吗呀嘛哦嗯哈啦呗哎哟哇"
     )
 
     private static func collapseCJKSpaces(_ text: String) -> String {
