@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Editorial Ink Punctuation Key with `@GestureState` touch safety.
-/// Tap = comma, flick up = full stop, hold = sliding punctuation strip + 中/英 switch.
+/// Editorial Ink Punctuation Key harmonized with iOS 16 native keyboard plates
+/// and race-free `@GestureState` touch recovery.
 struct PunctuationKey: View {
     @ObservedObject var model: KeyboardModel
     let palette: KBPalette
@@ -16,7 +16,7 @@ struct PunctuationKey: View {
         var selected = 0
     }
 
-    static let width: CGFloat = 54
+    static let width: CGFloat = 58
     private static let cell: CGFloat = 40
     private static let menuInset: CGFloat = 4
     private static let flick: CGFloat = 18
@@ -26,7 +26,7 @@ struct PunctuationKey: View {
         let marks = model.punctuation
         face(marks)
             .background(palette.key, in: shape)
-            .overlay(shape.strokeBorder(palette.hairline, lineWidth: 0.75))
+            .overlay(shape.strokeBorder(palette.hairline, lineWidth: 0.5))
             .shadow(color: palette.keyShadow, radius: 0, y: 1)
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -35,7 +35,11 @@ struct PunctuationKey: View {
                     .onEnded { _ in ended(marks: marks, commit: true) }
             )
             .t4OnChange(of: isTouching) { was, now in
-                if was, !now { ended(marks: marks, commit: false) }
+                guard was, !now else { return }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if !isTouching, touch != nil { ended(marks: marks, commit: false) }
+                }
             }
             .overlay(alignment: .bottomLeading) {
                 if let touch, touch.menuOpen {
@@ -92,9 +96,9 @@ struct PunctuationKey: View {
             .background { if selected == toggle { shape.fill(palette.pillFill) } }
         }
         .padding(Self.menuInset)
-        .background(palette.key, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .background(palette.menuSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(palette.hairlineStrong, lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 3)
         .fixedSize()
     }
 
@@ -153,7 +157,7 @@ struct PunctuationKey: View {
     }
 }
 
-/// Editorial Ink Spacebar with `@GestureState`-safe horizontal cursor trackpad.
+/// Editorial Ink Spacebar with race-free horizontal cursor trackpad.
 struct SpaceKey: View {
     @ObservedObject var model: KeyboardModel
     let palette: KBPalette
@@ -172,12 +176,12 @@ struct SpaceKey: View {
             Text(L("空格", "space")).opacity(tracking ? 0 : 1)
             Image(systemName: "arrow.left.and.right").opacity(tracking ? 1 : 0)
         }
-        .font(.system(size: 14.5, weight: .medium))
+        .font(.system(size: 15, weight: .regular))
         .foregroundStyle(palette.ink)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(shape)
         .background(palette.key, in: shape)
-        .overlay(shape.strokeBorder(palette.hairline, lineWidth: 0.75))
+        .overlay(shape.strokeBorder(palette.hairline, lineWidth: 0.5))
         .shadow(color: palette.keyShadow, radius: 0, y: 1)
         .animation(.easeInOut(duration: 0.12), value: tracking)
         .gesture(
@@ -207,9 +211,13 @@ struct SpaceKey: View {
                 }
         )
         .t4OnChange(of: isTouching) { was, now in
-            if was, !now {
-                pressed = false
-                tracking = false
+            guard was, !now else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(50))
+                if !isTouching {
+                    pressed = false
+                    tracking = false
+                }
             }
         }
         .accessibilityElement()

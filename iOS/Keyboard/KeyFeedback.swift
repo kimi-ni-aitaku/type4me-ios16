@@ -129,8 +129,11 @@ struct KeyRepeat: ViewModifier {
                     }
             )
             .t4OnChange(of: isTouching) { was, now in
-                if was, !now {
-                    finishPress(triggered: false)
+                guard was, !now else { return }
+                // Defer 50ms so normal `.onEnded` always fires first; catches system interruptions only.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if !isTouching, repeats > 0 { finishPress(triggered: false) }
                 }
             }
             .onDisappear {

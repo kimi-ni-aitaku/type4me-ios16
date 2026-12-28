@@ -107,8 +107,8 @@ final class KeyboardViewController: UIInputViewController {
 }
 
 enum KeyboardMetrics {
-    static let portraitHeight: CGFloat = 248
-    static let landscapeHeight: CGFloat = 188
+    static let portraitHeight: CGFloat = 260
+    static let landscapeHeight: CGFloat = 192
 
     static func height(for traits: UITraitCollection) -> CGFloat {
         traits.verticalSizeClass == .compact ? landscapeHeight : portraitHeight

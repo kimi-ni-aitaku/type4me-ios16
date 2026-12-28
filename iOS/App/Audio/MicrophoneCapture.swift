@@ -1,14 +1,16 @@
 import Accelerate
 import AVFoundation
+import Foundation
 import os
 
 /// Microphone capture resampled to 16 kHz mono 16-bit PCM in 100 ms (3,200 B) chunks.
 ///
-/// Performance guarantees:
-/// - `converter` and reusable conversion buffer are configured under lock BEFORE the tap runs.
+/// Audio quality & performance guarantees:
+/// - `converter` is configured under lock BEFORE the tap starts (zero data race).
+/// - Output PCM buffer is sized strictly to the exact conversion frame count (never oversized)
+///   with a 10 ms fade-in on the first forwarded chunk to suppress MEMS hardware power-on pops.
 /// - RMS is computed via Accelerate `vDSP_rmsqv` SIMD.
-/// - Audio level is written straight into `SharedTelemetryBus` (`mmap`, <200 ns, zero MainActor hop).
-/// - Chunk assembly uses a fixed head/tail ring slice without O(N) `Data.removeFirst`.
+/// - Audio level writes straight into `SharedTelemetryBus` (`mmap`, <200 ns, zero MainActor hop).
 final class MicrophoneCapture {
     private let logger = Logger(subsystem: "com.type4me.ios", category: "Microphone")
     private let queue = DispatchQueue(label: "com.type4me.ios.capture", qos: .userInteractive)
@@ -16,16 +18,18 @@ final class MicrophoneCapture {
         commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true
     )!
     private static let chunkBytes = 3_200 // 100 ms @ 16 kHz Int16 mono
+    private static let fadeInSamples = 160 // 10 ms @ 16 kHz
 
     private let converterLock = NSLock()
     private var converter: AVAudioConverter?
     private var reusableOutBuffer: AVAudioPCMBuffer?
-    private var floatScratch = [Float](repeating: 0, count: 4096)
+    private var floatScratch = [Float](repeating: 0, count: 1024)
 
     // Accessed strictly on `queue`
     private var ring = Data()
     private var ringReadOffset = 0
     private var isForwarding = false
+    private var needsFadeIn = false
     private var onChunk: ((Data) -> Void)?
     private var localLevelHandler: ((Float) -> Void)?
 
@@ -74,7 +78,6 @@ final class MicrophoneCapture {
         }
     }
 
-    /// Rebuilds the capture tap cleanly if the audio route/sample rate changed mid-recording.
     func restartForRouteChange() throws {
         guard isRunning else { return }
         stopEngine(restartSilence: true, keepForwarding: true)
@@ -100,6 +103,7 @@ final class MicrophoneCapture {
         if !keepForwarding {
             queue.sync {
                 isForwarding = false
+                needsFadeIn = false
                 ring.removeAll(keepingCapacity: true)
                 ringReadOffset = 0
                 onChunk = nil
@@ -115,6 +119,7 @@ final class MicrophoneCapture {
             ringReadOffset = 0
             self.onChunk = onChunk
             self.localLevelHandler = onLocalLevel
+            needsFadeIn = true
             isForwarding = true
         }
     }
@@ -123,6 +128,7 @@ final class MicrophoneCapture {
         SharedTelemetryBus.shared.writeLevel(0)
         return queue.sync {
             isForwarding = false
+            needsFadeIn = false
             let tail: Data
             if ringReadOffset < ring.count {
                 tail = Data(ring[ringReadOffset..<ring.count])
@@ -174,11 +180,9 @@ final class MicrophoneCapture {
 
     private func installConverter(from inputFormat: AVAudioFormat) {
         let conv = AVAudioConverter(from: inputFormat, to: targetFormat)
-        let cap = AVAudioFrameCount(ceil(4096.0 * targetFormat.sampleRate / max(inputFormat.sampleRate, 8000)) + 64)
-        let buf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: cap)
         converterLock.lock()
         converter = conv
-        reusableOutBuffer = buf
+        reusableOutBuffer = nil
         converterLock.unlock()
     }
 
@@ -189,11 +193,11 @@ final class MicrophoneCapture {
             return
         }
         let ratio = targetFormat.sampleRate / max(buffer.format.sampleRate, 1)
-        let needed = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
+        let exactCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 32)
         let output: AVAudioPCMBuffer
-        if let existing = reusableOutBuffer, existing.frameCapacity >= needed {
+        if let existing = reusableOutBuffer, existing.frameCapacity == exactCapacity {
             output = existing
-        } else if let fresh = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: needed) {
+        } else if let fresh = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: exactCapacity) {
             reusableOutBuffer = fresh
             output = fresh
         } else {
@@ -201,27 +205,31 @@ final class MicrophoneCapture {
             return
         }
 
-        output.frameLength = 0
+        // Apple AVAudioConverter contract: frameLength must equal available capacity before convert.
+        output.frameLength = output.frameCapacity
+        if let ch = output.int16ChannelData?[0] {
+            memset(ch, 0, Int(output.frameCapacity) * MemoryLayout<Int16>.size)
+        }
+
         var consumed = false
         var error: NSError?
-        converter.convert(to: output, error: &error) { _, status in
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
             if consumed {
-                status.pointee = .noDataNow
+                outStatus.pointee = .noDataNow
                 return nil
             }
             consumed = true
-            status.pointee = .haveData
+            outStatus.pointee = .haveData
             return buffer
         }
 
-        guard error == nil, output.frameLength > 0, let samples = output.int16ChannelData?[0] else {
+        guard status != .error, error == nil, output.frameLength > 0, let samples = output.int16ChannelData?[0] else {
             converterLock.unlock()
             return
         }
         let count = Int(output.frameLength)
         let data = Data(bytes: samples, count: count * 2)
 
-        // Accelerate vDSP RMS calculation
         if floatScratch.count < count {
             floatScratch = [Float](repeating: 0, count: count)
         }
@@ -238,17 +246,34 @@ final class MicrophoneCapture {
         queue.async { [weak self] in
             guard let self, self.isForwarding else { return }
             self.localLevelHandler?(level)
-            self.ring.append(data)
+            var payload = data
+            if self.needsFadeIn {
+                self.needsFadeIn = false
+                Self.applyFadeIn(&payload, samples: Self.fadeInSamples)
+            }
+            self.ring.append(payload)
             while self.ring.count - self.ringReadOffset >= Self.chunkBytes {
                 let end = self.ringReadOffset + Self.chunkBytes
                 let chunk = Data(self.ring[self.ringReadOffset..<end])
                 self.ringReadOffset = end
                 self.onChunk?(chunk)
             }
-            // Compact once read cursor crosses 16 KB to keep memory bounded O(1).
             if self.ringReadOffset >= 16_384 {
                 self.ring.removeSubrange(0..<self.ringReadOffset)
                 self.ringReadOffset = 0
+            }
+        }
+    }
+
+    private static func applyFadeIn(_ data: inout Data, samples fadeCount: Int) {
+        let total = data.count / 2
+        let limit = min(total, fadeCount)
+        guard limit > 0 else { return }
+        data.withUnsafeMutableBytes { raw in
+            let ptr = raw.bindMemory(to: Int16.self)
+            for i in 0..<limit {
+                let gain = Float(i) / Float(limit)
+                ptr[i] = Int16(Float(ptr[i]) * gain)
             }
         }
     }
