@@ -109,10 +109,16 @@ struct ChatClient: Sendable {
 
     func complete(system: String?, user: String, timeout: TimeInterval = 20) async throws -> String {
         do {
-            return try await send(system: system, user: user, timeout: timeout, includeThinkingControls: true)
+            return try await send(system: system, user: user, timeout: timeout, thinkingOverride: nil)
         } catch ChatClientError.http(let code, _) where (code == 400 || code == 422) && hasOptionalThinkingControls {
-            // Automatic fallback if a newer or custom proxy endpoint rejects optional thinking parameters.
-            return try await send(system: system, user: user, timeout: timeout, includeThinkingControls: false)
+            // For Gemini 3.x Flash models that require "minimal" instead of "none", try "minimal" once,
+            // then fall back cleanly to omitting all optional thinking fields.
+            if config.provider == LLMProvider.gemini.rawValue {
+                if let minimal = try? await send(system: system, user: user, timeout: timeout, thinkingOverride: "minimal") {
+                    return minimal
+                }
+            }
+            return try await send(system: system, user: user, timeout: timeout, thinkingOverride: "omit")
         }
     }
 
@@ -124,8 +130,9 @@ struct ChatClient: Sendable {
         system: String?,
         user: String,
         timeout: TimeInterval,
-        includeThinkingControls: Bool
+        thinkingOverride: String?
     ) async throws -> String {
+        let includeThinkingControls = (thinkingOverride != "omit")
         let isClaude = LLMProvider(rawValue: config.provider) == .claude
         let path = isClaude ? "/messages" : "/chat/completions"
         guard let url = URL(string: config.baseURL + path), url.host != nil else {
@@ -175,13 +182,15 @@ struct ChatClient: Sendable {
             ]
 
             if includeThinkingControls {
-                var effort = config.reasoningEffort
-                switch config.thinkingOff {
-                case "thinking": body["thinking"] = ["type": "disabled"]
-                case "enableThinking": body["enable_thinking"] = false
-                case "reasoning": body["reasoning"] = ["effort": "none"]
-                case "reasoningEffort": effort = "none"
-                default: break
+                var effort = thinkingOverride ?? config.reasoningEffort
+                if thinkingOverride == nil {
+                    switch config.thinkingOff {
+                    case "thinking": body["thinking"] = ["type": "disabled"]
+                    case "enableThinking": body["enable_thinking"] = false
+                    case "reasoning": body["reasoning"] = ["effort": "none"]
+                    case "reasoningEffort": effort = "none"
+                    default: break
+                    }
                 }
                 if let effort { body["reasoning_effort"] = effort }
                 if config.reasoningSplit { body["reasoning_split"] = true }
@@ -270,6 +279,11 @@ struct LLMProviderPreset: Identifiable, Hashable {
 
     func thinkingOff(for model: String) -> String? {
         guard provider != .openrouter else { return nil }
+        if provider == .gemini {
+            // Google's OpenAI-compatible endpoint supports `reasoning_effort: "none"` (2.5 Flash)
+            // with automatic fallback to `"minimal"` (3.x Flash) or omit if rejected.
+            return "reasoningEffort"
+        }
         switch provider.thinkingDisableField(for: model) {
         case .thinking: return "thinking"
         case .enableThinking: return "enableThinking"

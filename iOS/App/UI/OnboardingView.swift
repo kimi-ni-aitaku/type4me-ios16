@@ -181,7 +181,7 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 16) {
             stepHeader(
                 L("试说一句话", "Try Dictating"),
-                L("点下面输入框，切到 Type4Me 键盘，按住深色胶囊说一句试试手感。", "Tap below, switch to the Type4Me keyboard, and hold the capsule to speak.")
+                L("点下面输入框，切到 Type4Me 键盘，按住中央圆钮说一句试试手感。", "Tap below, switch to the Type4Me keyboard, and hold the center orb to speak.")
             )
 
             TextField(L("点这里调出 Type4Me 键盘…", "Tap here to bring up Type4Me…"), text: $trialText, axis: .vertical)

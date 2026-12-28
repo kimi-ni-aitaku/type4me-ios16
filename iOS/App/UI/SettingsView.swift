@@ -29,6 +29,7 @@ struct SettingsView: View {
     @State private var keyHaptics = SharedSettings.keyHaptics
     @State private var keySounds = SharedSettings.keySounds
     @State private var keyboardClipboard = SharedSettings.keyboardClipboard
+    @State private var alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
     @State private var intelliSenseContext = SharedSettings.intelliSenseContext
     @State private var language = AppLanguage.override?.rawValue ?? "system"
     @State private var cjkSpacing = TextOutputSettings.cjkSpacing
@@ -251,6 +252,12 @@ struct SettingsView: View {
                 Hairline()
                 toggleRow(L("剪贴板快捷粘贴", "Clipboard Quick Paste"), isOn: $keyboardClipboard)
                     .t4OnChange(of: keyboardClipboard) { _, on in SharedSettings.keyboardClipboard = on }
+                Hairline()
+                toggleRow(L("键盘内常驻实时字幕（远程控屏推荐）", "Always Show Caption in Keyboard"), isOn: $alwaysShowKeyboardLiveText)
+                    .t4OnChange(of: alwaysShowKeyboardLiveText) { _, on in
+                        SharedSettings.alwaysShowKeyboardLiveText = on
+                        DarwinNotifier.post(DarwinName.configChanged)
+                    }
                 Hairline()
                 Button { AppLinks.openKeyboardSettings() } label: {
                     HStack(spacing: 12) {

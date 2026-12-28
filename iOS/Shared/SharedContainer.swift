@@ -61,6 +61,12 @@ enum SharedSettings {
         static let fullWidthPunctuation = "fullWidthPunctuation"
         static let intelliSenseContext = "intelliSenseContext"
         static let keyboardClipboard = "keyboardClipboard"
+        static let alwaysShowKeyboardLiveText = "alwaysShowKeyboardLiveText"
+    }
+
+    static var alwaysShowKeyboardLiveText: Bool {
+        get { SharedContainer.defaults?.bool(forKey: Key.alwaysShowKeyboardLiveText) ?? false }
+        set { SharedContainer.defaults?.set(newValue, forKey: Key.alwaysShowKeyboardLiveText) }
     }
 
     static var keyboardClipboard: Bool {

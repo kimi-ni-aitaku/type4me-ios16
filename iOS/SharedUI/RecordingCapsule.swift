@@ -497,7 +497,9 @@ private struct BloomingInkText: View {
             let split = text.index(text.startIndex, offsetBy: min(settledCount, text.count))
             let settled = Text(verbatim: String(text[..<split])).foregroundColor(color)
             let fresh = Text(verbatim: String(text[split...])).foregroundColor(color.opacity(0.38 + 0.62 * progress))
-            Text("\(settled)\(fresh)")
+            // Use `Text + Text` instead of `Text("\(settled)\(fresh)")`: iOS 16 SwiftUI's
+            // LocalizedStringKey interpolation renders the 2nd interpolated Text as literal "1"!
+            settled + fresh
         }
         .t4OnChange(of: text) { old, new in
             guard !reduceMotion else { return }

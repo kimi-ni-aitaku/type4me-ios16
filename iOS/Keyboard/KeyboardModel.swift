@@ -64,10 +64,10 @@ final class KeyboardModel: ObservableObject {
     @Published var isCompactHeight = false
     @Published var translationTarget: TranslationLanguage = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
     @Published var showsTranslatePicker = false
-    /// True once live speech is verified rendering directly inside the host field via `setMarkedText`.
-    /// Automatically stays `false` in apps that ignore `setMarkedText` (e.g. UU Remote / ToDesk),
-    /// causing the keyboard to seamlessly display the live preview banner instead.
-    @Published private(set) var inlineConfirmed = false
+    /// True while live speech is assumed/verified rendering directly at the cursor via `setMarkedText`.
+    /// Automatically flips to `false` if an empty host field ignores `setMarkedText` (e.g. UU Remote).
+    @Published private(set) var inlineConfirmed = true
+    @Published private(set) var alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
 
     /// Read directly at 60 fps by `LivingAuroraStage` / `FluidAcousticWave` via `SharedTelemetryBus` (`mmap`).
     let meter: AudioLevelMeter = {
@@ -86,6 +86,7 @@ final class KeyboardModel: ObservableObject {
     private var startDocumentID: UUID?
     private var acknowledged = false
     private var hasInlineMarkedText = false
+    private var hadTextBeforeStart = false
     private var inlineMarkedText = ""
     private var replacedSelectionOnStart: String?
     private var correctionInFlight: (request: CorrectionRequest, again: Bool)?
@@ -125,6 +126,7 @@ final class KeyboardModel: ObservableObject {
         KeyFeedback.reload()
         mode = SharedSettings.selectedMode
         llmConfigured = SharedSettings.llmConfigured
+        alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
         translationTarget = ModeLibrary.definition(for: DictationMode.translation.rawValue)?.translationTarget ?? .english
         showsTranslatePicker = false
         if !llmConfigured, mode.usesLLM { mode = .quick }
@@ -219,6 +221,7 @@ final class KeyboardModel: ObservableObject {
         ModeLibrary.invalidateCache()
         language = AppLanguage.current
         llmConfigured = SharedSettings.llmConfigured
+        alwaysShowKeyboardLiveText = SharedSettings.alwaysShowKeyboardLiveText
         if !llmConfigured, mode.usesLLM { mode = .quick }
     }
 
@@ -338,9 +341,10 @@ final class KeyboardModel: ObservableObject {
         startDocumentID = controller.proxy.documentIdentifier
         correctionInFlight = pendingCorrection()
         replacedSelectionOnStart = correctionInFlight == nil ? controller.proxy.selectedText : nil
+        hadTextBeforeStart = controller.proxy.hasText
         hasInlineMarkedText = false
         inlineMarkedText = ""
-        inlineConfirmed = false
+        inlineConfirmed = (correctionInFlight == nil)
         inlineVerifyTask?.cancel()
         liveText = ""
         notice = nil
@@ -414,9 +418,10 @@ final class KeyboardModel: ObservableObject {
         acknowledged = false
         correctionInFlight = nil
         hasInlineMarkedText = false
+        hadTextBeforeStart = false
         inlineMarkedText = ""
         replacedSelectionOnStart = nil
-        inlineConfirmed = false
+        inlineConfirmed = true
         inlineVerifyTask?.cancel()
         phase = .idle
         liveText = ""
@@ -456,20 +461,21 @@ final class KeyboardModel: ObservableObject {
         inlineMarkedText = text
         hasInlineMarkedText = true
 
-        // Verify on the next UIKit turn whether the host field actually accepted `setMarkedText`.
-        // Native iOS apps (WeChat/Notes/Xiaohongshu) reflect it in `documentContextBeforeInput`;
-        // remote-desktop bridges (UU Remote / ToDesk) ignore it, triggering automatic keyboard fallback.
-        let tail = String(text.suffix(min(text.count, 8)))
+        // On an initially empty field, native iOS inputs flip `hasText` to true immediately upon
+        // `setMarkedText` (even when SwiftUI `TextField` keeps `documentContextBeforeInput` empty).
+        // Remote-desktop bridges (UU Remote / ToDesk) ignore `setMarkedText`, leaving `hasText == false`,
+        // which triggers automatic fallback to the keyboard's top live transcript banner.
+        guard !hadTextBeforeStart else { return }
         let docID = startDocumentID
         inlineVerifyTask?.cancel()
         inlineVerifyTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(24))
+            try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, let self, self.hasInlineMarkedText,
                   let p = self.controller?.proxy, p.documentIdentifier == docID
             else { return }
-            let reflected = (p.documentContextBeforeInput ?? "").hasSuffix(tail)
-            if self.inlineConfirmed != reflected {
-                self.inlineConfirmed = reflected
+            let accepted = p.hasText || !(p.documentContextBeforeInput ?? "").isEmpty
+            if self.inlineConfirmed != accepted {
+                self.inlineConfirmed = accepted
             }
         }
     }

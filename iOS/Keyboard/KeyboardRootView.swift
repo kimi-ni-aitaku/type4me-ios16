@@ -113,9 +113,9 @@ struct KeyboardRootView: View {
     private var showsKeyboardLiveTranscript: Bool {
         guard !isIdle else { return false }
         if model.isCorrecting { return true }
-        // Automatically show live transcript inside keyboard when host app (e.g. UU Remote / ToDesk)
-        // does not render `setMarkedText` inline at the cursor.
-        return !model.liveText.isEmpty && !model.inlineConfirmed
+        // Show live transcript inside keyboard only when the host ignores `setMarkedText`
+        // (e.g. UU Remote / ToDesk) or when the user explicitly enabled always-show in Settings.
+        return !model.liveText.isEmpty && (!model.inlineConfirmed || model.alwaysShowKeyboardLiveText)
     }
 
     private var topBarHeight: CGFloat {
