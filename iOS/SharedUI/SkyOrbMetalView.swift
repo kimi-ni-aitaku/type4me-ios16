@@ -33,13 +33,7 @@ private final class SkyOrbMetalEngine {
               let queue = device.makeCommandQueue()
         else { return nil }
 
-        let library: MTLLibrary?
-        if let bundleLib = try? device.makeDefaultLibrary(bundle: Bundle(for: SkyOrbMetalEngine.self)) {
-            library = bundleLib
-        } else {
-            library = device.makeDefaultLibrary()
-        }
-        guard let library,
+        guard let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
               let vfn = library.makeFunction(name: "skyOrbVertex"),
               let ffn = library.makeFunction(name: "skyOrbFragment")
         else { return nil }
@@ -54,6 +48,189 @@ private final class SkyOrbMetalEngine {
         self.queue = queue
         self.pipeline = pipeline
     }
+
+    /// Compiled once per process by iOS's built-in Metal runtime (~2 ms, cached by OS).
+    private static let shaderSource = #"""
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct SkyOrbUniforms {
+        float time;
+        float drift;
+        float energy;
+        float trail;
+        float active;
+        float processing;
+        float cancelMix;
+        float lockMix;
+        float needsApp;
+        float isDark;
+        float pad0;
+        float pad1;
+    };
+
+    struct VertexOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex VertexOut skyOrbVertex(uint vid [[vertex_id]]) {
+        float2 pos[3] = {
+            float2(-1.0, -1.0),
+            float2( 3.0, -1.0),
+            float2(-1.0,  3.0)
+        };
+        VertexOut out;
+        out.position = float4(pos[vid], 0.0, 1.0);
+        out.uv = pos[vid];
+        return out;
+    }
+
+    static inline float hash21(float2 p) {
+        p = fract(p * float2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+    }
+
+    static inline float vnoise(float2 p) {
+        float2 i = floor(p);
+        float2 f = fract(p);
+        float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+        float a = hash21(i);
+        float b = hash21(i + float2(1.0, 0.0));
+        float c = hash21(i + float2(0.0, 1.0));
+        float d = hash21(i + float2(1.0, 1.0));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    }
+
+    static inline float fbm4(float2 p) {
+        const float2x2 rot = float2x2(float2(0.80, 0.60), float2(-0.60, 0.80));
+        float v = 0.0;
+        float amp = 0.55;
+        for (int i = 0; i < 4; ++i) {
+            v += amp * vnoise(p);
+            p = rot * p * 1.86 + float2(17.1, 31.7);
+            amp *= 0.44;
+        }
+        return v;
+    }
+
+    static inline float2 rot2d(float2 p, float a) {
+        float s = sin(a);
+        float c = cos(a);
+        return float2(c * p.x - s * p.y, s * p.x + c * p.y);
+    }
+
+    fragment float4 skyOrbFragment(VertexOut in [[stage_in]],
+                                   constant SkyOrbUniforms& u [[buffer(0)]]) {
+        float2 uv = in.uv;
+        float dist = length(uv);
+        float ang = atan2(uv.y, uv.x);
+
+        // Dynamic organic silhouette:
+        // - Rock-calm perfect circle at rest / silence
+        // - Bold ChatGPT-style radial swell (+24%) + fluid multi-harmonic edge undulation on speech
+        float breath = (1.0 - u.needsApp) * 0.010 * sin(u.time * 1.65);
+        float baseR = mix(0.64, 0.70, u.active) + u.energy * 0.135 + u.trail * 0.025 + breath;
+
+        float morphAmp = u.energy * 0.056 + u.processing * 0.016;
+        float ripple = 0.50 * sin(ang * 2.0 + u.time * 4.2)
+                     + 0.32 * sin(ang * 3.0 - u.time * 5.7 + 1.25)
+                     + 0.18 * cos(ang * 5.0 + u.time * 7.6 + 0.45);
+        float r = clamp(baseR + morphAmp * ripple, 0.56, 0.89);
+
+        float aa = 0.016;
+        float orbMask = smoothstep(r + aa, r - aa, dist);
+
+        // Spherical hemisphere projection so clouds physically curve across the 3D dome
+        float2 p = uv / max(r, 0.001);
+        float d2 = dot(p, p);
+        float z = sqrt(max(0.0, 1.0 - min(d2, 0.999)));
+        float2 sp = p * (0.76 + 0.42 * (1.0 - z));
+
+        if (u.processing > 0.001) {
+            float swirl = u.processing * (1.15 * (1.0 - clamp(length(p), 0.0, 1.0)) + u.time * 0.72);
+            sp = rot2d(sp, swirl);
+        }
+
+        // Two-stage domain-warped pillowy fBM cumulus clouds (OpenAI ChatGPT Voice aesthetic)
+        float d = u.drift;
+        float2 q = float2(
+            fbm4(sp * 0.98 + float2(d * 0.28, -d * 0.19)),
+            fbm4(sp * 0.98 + float2(5.2 - d * 0.22, 1.3 + d * 0.25))
+        );
+        float warp = 1.15 + u.energy * 0.65 + u.processing * 0.30;
+        float2 w = float2(
+            fbm4(sp * 1.18 + warp * q + float2(1.7 - d * 0.20, 9.2 + d * 0.23)),
+            fbm4(sp * 1.18 + warp * q + float2(8.3 + d * 0.24, 2.8 - d * 0.17))
+        );
+
+        float2 cloudCoord = sp * 1.08 + 1.05 * w + float2(d * 0.12, -d * 0.08);
+        float rawCloud = fbm4(cloudCoord);
+        float rawLit = fbm4(cloudCoord + float2(-0.16, 0.20));
+        float billow = clamp((rawCloud - rawLit) * 1.8 + 0.52, 0.0, 1.0);
+
+        // Soft velvety cumulus density — preserves sky depth even at peak vocal energy (never blows out!)
+        float cloudDensity = smoothstep(0.24, 0.84, rawCloud + 0.04 * u.energy);
+        float sunBias = clamp(0.54 + 0.26 * p.y - 0.20 * p.x, 0.0, 1.0);
+        cloudDensity = clamp(cloudDensity * (0.72 + 0.36 * sunBias) + 0.05 * u.energy * z, 0.0, 0.90);
+
+        // Official ChatGPT Cerulean-Periwinkle Sky & Milky Pearl Cloud Palette
+        float3 skyDeep   = mix(float3(0.47, 0.65, 0.98), float3(0.34, 0.54, 0.96), u.isDark);
+        float3 skyMid    = mix(float3(0.68, 0.80, 1.00), float3(0.55, 0.72, 0.99), u.isDark);
+        float3 skyLav    = mix(float3(0.75, 0.78, 0.99), float3(0.63, 0.68, 0.98), u.isDark);
+        float3 cloudBase = float3(0.88, 0.93, 1.00);
+        float3 cloudPeak = float3(0.97, 0.985, 1.00);
+
+        if (u.cancelMix > 0.001) {
+            skyDeep   = mix(skyDeep,   float3(0.92, 0.30, 0.42), u.cancelMix);
+            skyMid    = mix(skyMid,    float3(0.98, 0.52, 0.60), u.cancelMix);
+            skyLav    = mix(skyLav,    float3(0.99, 0.66, 0.72), u.cancelMix);
+            cloudBase = mix(cloudBase, float3(1.00, 0.89, 0.91), u.cancelMix);
+        }
+        if (u.lockMix > 0.001) {
+            skyDeep   = mix(skyDeep,   float3(0.08, 0.70, 0.50), u.lockMix);
+            skyMid    = mix(skyMid,    float3(0.28, 0.84, 0.66), u.lockMix);
+            skyLav    = mix(skyLav,    float3(0.54, 0.92, 0.78), u.lockMix);
+            cloudBase = mix(cloudBase, float3(0.90, 0.99, 0.96), u.lockMix);
+        }
+        if (u.needsApp > 0.001) {
+            float3 mistDeep = mix(float3(0.78, 0.81, 0.86), float3(0.26, 0.28, 0.33), u.isDark);
+            float3 mistMid  = mix(float3(0.88, 0.90, 0.94), float3(0.36, 0.39, 0.45), u.isDark);
+            skyDeep   = mix(skyDeep,   mistDeep, u.needsApp);
+            skyMid    = mix(skyMid,    mistMid,  u.needsApp);
+            skyLav    = mix(skyLav,    mistMid,  u.needsApp);
+            cloudBase = mix(cloudBase, mix(float3(0.95, 0.96, 0.98), float3(0.46, 0.49, 0.55), u.isDark), u.needsApp);
+            cloudPeak = mix(cloudPeak, mix(float3(0.99, 0.99, 1.00), float3(0.56, 0.59, 0.66), u.isDark), u.needsApp);
+        }
+
+        float3 sky = mix(skyDeep, skyMid, sunBias);
+        sky = mix(sky, skyLav, smoothstep(0.0, 1.0, (-p.x * 0.5 - p.y * 0.5 + 0.5)) * 0.48);
+        float3 cloudColor = mix(cloudBase, cloudPeak, smoothstep(0.30, 0.88, billow + 0.08 * u.energy));
+        float3 orbRGB = mix(sky, cloudColor, cloudDensity);
+
+        // Subtle spherical edge depth + delicate top-left sky sheen (controlled highlight, zero blow-out)
+        float rim = pow(1.0 - z, 2.0);
+        orbRGB = mix(orbRGB, skyDeep * 0.95, rim * 0.30);
+
+        float spec = pow(max(0.0, dot(normalize(float3(p, z)), normalize(float3(-0.42, 0.52, 0.74)))), 12.0);
+        orbRGB += float3(1.0) * spec * (0.07 + 0.04 * u.energy) * (1.0 - u.needsApp * 0.7);
+        orbRGB += float3(0.95, 0.97, 1.0) * z * (0.045 * u.energy + 0.05 * u.processing * (0.5 + 0.5 * sin(u.time * 4.5)));
+        orbRGB = clamp(orbRGB, 0.0, 0.99);
+
+        // Single Typeless-disciplined atmospheric outer halo (calm at rest, blooms generously on voice!)
+        float outT = max(0.0, (dist - r) / max(1.0 - r, 0.001));
+        float outerFade = smoothstep(1.0, 0.76, dist);
+        float haloStrength = (1.0 - u.needsApp) * (0.05 + u.active * 0.06 + u.trail * 0.32 + u.energy * 0.18);
+        float haloAlpha = exp(-outT * 3.4) * outerFade * haloStrength * (1.0 - orbMask);
+        float3 haloRGB = mix(skyMid, skyDeep, 0.42);
+
+        float totalAlpha = clamp(orbMask + haloAlpha, 0.0, 1.0);
+        float3 premulRGB = orbRGB * orbMask + haloRGB * haloAlpha;
+        return float4(premulRGB, totalAlpha);
+    }
+    """#
 }
 
 @MainActor
